@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="color-scheme" content="dark" />
-<meta name="theme-color" content="#2b3a75" />
+<meta name="theme-color" content="#4258a3" />
 <meta http-equiv="Cache-Control" content="no-cache" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="mobile-web-app-capable" content="yes" />
@@ -49,34 +49,44 @@
     --slot-edge:rgba(255,255,255,.15);
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  /* 全屏：html 也刷上背景色，上下拉动/刘海/底部安全区露出的
-     都是同一片蓝，不再有黑边。 */
-  html{margin:0;padding:0;height:100%;background:var(--bg3);overflow:hidden}
+  /* 全屏无断层：底色渐变不刷在 body 上——body 高度（100dvh）
+     在主屏幕独立模式/安全区下会比整块屏幕短一截，body 一结束
+     就露出 html 的纯色，屏幕上下就出现一条横向断层线。
+     渐变改刷到下面 body::before 那层 fixed 背景上，它永远盖满
+     整个视口；html 只留一层同色系渐变兜底上下拉动露出的区域。 */
+  html{
+    margin:0;padding:0;height:100%;overflow:hidden;
+    background:linear-gradient(180deg,#4258a3 0%,#33478c 34%,#27366e 62%,#1b2650 100%);
+  }
   body{
     margin:0;padding:0;
     font-family:ui-rounded,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
     color:var(--ink);
-    background:
-      radial-gradient(120% 70% at 50% -10%, rgba(120,170,255,.35), transparent 60%),
-      linear-gradient(180deg,var(--bg) 0%,var(--bg2) 52%,var(--bg3) 100%);
+    background:transparent;
     height:100vh;height:100svh;height:100dvh;
     user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
     overscroll-behavior:none;
     overflow:hidden;
   }
-  /* 背景柔光慢慢漂移，营造放松氛围 */
+  /* 整片背景（底色渐变+柔光）都在这一层 fixed 上：inset:-20%
+     让它比视口还大一圈，漂移动画和安全区都露不出边，上下
+     永远是一整片连续渐变，没有断层。渐变多加两个中间色标、
+     上下色差收小，过渡更顺，不再上半截亮、下半截突然发暗。 */
   body::before{
     content:"";position:fixed;inset:-20%;pointer-events:none;z-index:0;
     background:
       radial-gradient(38% 30% at 18% 12%, rgba(120,220,255,.22), transparent 70%),
       radial-gradient(42% 34% at 85% 78%, rgba(255,150,210,.16), transparent 70%),
       radial-gradient(30% 26% at 72% 18%, rgba(255,220,130,.13), transparent 70%),
-      radial-gradient(36% 30% at 12% 88%, rgba(110,255,190,.10), transparent 70%);
+      radial-gradient(36% 30% at 12% 88%, rgba(110,255,190,.10), transparent 70%),
+      radial-gradient(120% 70% at 50% -10%, rgba(120,170,255,.35), transparent 60%),
+      linear-gradient(180deg,#4258a3 0%,#33478c 34%,#27366e 62%,#1b2650 100%);
     animation:drift 22s ease-in-out infinite alternate;
   }
-  /* 一层淡淡的点阵，铺满全屏，边缘渐隐 */
+  /* 一层淡淡的点阵，同样超出视口一圈铺，边缘渐隐，
+     免得点阵在屏幕底部戛然而止又成一条断层 */
   body::after{
-    content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+    content:"";position:fixed;inset:-12% 0;pointer-events:none;z-index:0;
     background-image:radial-gradient(rgba(255,255,255,.09) 1.2px, transparent 1.7px);
     background-size:26px 26px;
     -webkit-mask-image:radial-gradient(90% 80% at 50% 45%, #000 30%, transparent 100%);
