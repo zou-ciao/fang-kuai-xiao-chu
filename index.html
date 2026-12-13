@@ -495,22 +495,26 @@
   // 每个音效有自己专属的播放器，页面一打开就合成好、预载好、停在 0 秒处，
   // 出声只是直接播，不换源。
   //
-  // 延迟的修法（真机反馈声音还是慢半拍）：
-  // 1) 以前每次出声前都把进度拨回 0，iPhone 上“定位到 0”本身要等一会儿
-  //    才开始播。现在播放器放完立刻自己归零备好，出声时不再定位，
-  //    只有同一个声音还没放完就又要响时才拨回去。
-  // 2) 拿起方块不出声（用户要求去掉）。按下那一刻静音做两件事：
-  //    把音频通道唤醒、把下一个要响的落子播放器静音试播一遍热好，
-  //    拖动这段时间足够它们就绪，松手落子直接出声，不用现起播。
-  //    解锁排在真声后面做，消除声也提前到画棋盘之前和落子声一起发。
-  // 3) 短音一停，iPhone 就让音频通道休眠，下一声要重新唤醒，这也是延迟。
+  // 延迟和“有的方块没声音”的修法：
+  // 1) 每个音效备 2~3 个播放器轮换。放完的播放器自己归零备好，
+  //    出声时挑一个已解锁、停在 0 秒的直接播——不定位、不重播，
+  //    iPhone 上“定位到 0 再播”正是延迟和偶尔没声的来源。
+  // 2) 拿起方块不出声（用户要求去掉）。按下时只检查下一个落子音
+  //    有没有备好的播放器：有就什么都不做；没有才静音预热一个。
+  //    以前每次拿起都强制把落子播放器静音试播一遍，快速放下时
+  //    预热还没结束、真声又要定位重播，两边打架，有的方块就没声了。
+  // 3) 真声响起的那一刻绝不启动别的播放器（包括保活循环和批量解锁），
+  //    iPhone 有时会把刚起播的真声顶掉。解锁只在按下/拖动时做，
+  //    保活循环只在手势里启动，出声时只给它续期。
+  // 4) 短音一停，iPhone 就让音频通道休眠，下一声要重新唤醒，这也是延迟。
   //    玩的时候用一段听不见的极低音量循环音把通道保持唤醒（见 warmEl），
   //    60 秒没动静、切后台、切别的软件、关声音时立刻停掉，
   //    不长期占用会话，别的软件音量不受影响、不会被放大。
   var muted = false;
   var audioReady = false; // 第一次手指按下之前不尝试出声，免得被系统拦下还报错
   var placeNoteIdx = 0; // 下一个落子音的序号，拿起时提前把它的播放器热好
-  var soundEls = {}, soundUnlocked = {};
+  var soundPools = {}; // 每个音效一组轮换播放器，见下面建播放器处
+  var audioGen = 0; // 切后台回来 +1，作废后台前没结束的预热结果
 
   // 把音符表 [频率, 延迟秒, 时长秒, 波形, 音量] 合成一段 WAV
   function renderWavUrl(notes){
@@ -591,46 +595,78 @@
   var SOUND_ORDER = ["place0", "clear0", "spawn", "almost",
     "place1", "clear1", "bad", "place2",
     "clear2", "place3", "clear3", "place4", "place5", "over"];
-  // 页面一打开就合成并预载好每个播放器，第一下出声零等待
+  // 每个音效备几个播放器轮换：消除声长、连着响，备 3 个；
+  // 其余备 2 个。出声永远挑停在 0 秒备好的那个，不用定位，
+  // 也不会撞上正在预热/正在响的那个——有的方块没声音就是这么来的。
+  var POOL_SIZES = { clear0:3, clear1:3, clear2:3, clear3:3 };
   SOUND_ORDER.forEach(function(key){
-    var el = new Audio();
-    el.preload = "auto";
-    el.volume = 1;
-    el.setAttribute("playsinline", "");
-    el.src = renderWavUrl(SOUND_NOTES[key]);
-    try{ el.load(); }catch(e){}
-    el.addEventListener("ended", function(){
-      el._realPlaying = false;
-      // 放完立刻归零备好：下次出声直接播，不用先定位到 0 等它就绪
-      try{ el.currentTime = 0; }catch(e){}
-    });
-    soundEls[key] = el;
-    soundUnlocked[key] = false;
+    var url = renderWavUrl(SOUND_NOTES[key]);
+    var pool = [];
+    var size = POOL_SIZES[key] || 2;
+    for(var i = 0; i < size; i++){
+      var el = new Audio();
+      el.preload = "auto";
+      el.volume = 1;
+      el.setAttribute("playsinline", "");
+      el.src = url;
+      try{ el.load(); }catch(e){}
+      el._ready = false;   // 已在手势里解锁过，非手势时刻也能出声
+      el._priming = false; // 正在静音预热
+      el._playing = false; // 正在响真声
+      el._seeking = false; // 正在归零定位，暂时别挑它
+      (function(clone){
+        clone.addEventListener("ended", function(){
+          clone._playing = false;
+          // 放完立刻归零备好；定位没完成前 _seeking 挡着，
+          // 出声先挑别的播放器，免得播到结尾处没声
+          clone._seeking = true;
+          try{ clone.currentTime = 0; }catch(e){}
+          setTimeout(function(){ clone._seeking = false; }, 350);
+        });
+        clone.addEventListener("seeked", function(){ clone._seeking = false; });
+        clone.addEventListener("pause", function(){ clone._playing = false; });
+        clone.addEventListener("error", function(){
+          clone._ready = false; clone._playing = false; clone._priming = false;
+        });
+      })(el);
+      pool.push(el);
+    }
+    soundPools[key] = pool;
   });
 
-  // 在手指手势里静音试播来解锁/热好播放器，之后非手势时刻也能出声。
-  // 一次解锁五个：拿起时没有声音要护着，可以多热几个，
-  // 按下加拖动两次就全部解锁完。force 时已解锁的也再热一遍，
-  // 免得播放器放凉了松手还要现起播。
-  function unlockSound(key, force){
-    var el = soundEls[key];
-    if(!el || (!force && soundUnlocked[key]) || el._unlocking || el._realPlaying) return;
-    el._unlocking = true;
-    el.muted = true;
+  // 在手指手势里静音试播来解锁一个播放器，之后非手势时刻也能出声。
+  // 只解锁还没解锁的，绝不重复预热已备好的——重复预热正是快速放下时
+  // 真声被顶掉、有的方块没声音的原因。
+  function unlockClone(clone){
+    if(!clone || clone._ready || clone._priming || clone._playing) return false;
+    var gen = audioGen;
+    clone._priming = true;
+    clone.muted = true;
     var done = function(ok){
-      el._unlocking = false;
-      el.muted = false;
-      if(ok) soundUnlocked[key] = true;
-      // 真声已经在响就别打断它（比如刚热好就松手落子）
-      if(!el._realPlaying){
-        try{ el.pause(); el.currentTime = 0; }catch(e){}
-      }
+      clone._priming = false;
+      if(ok && gen === audioGen) clone._ready = true;
+      clone.muted = false;
+      // 真声已经接管这个播放器（预热没完就放下了）：别暂停、别定位，
+      // 让它直接响下去
+      if(clone._playing) return;
+      try{
+        clone.pause();
+        clone._seeking = true;
+        clone.currentTime = 0;
+      }catch(e){}
+      setTimeout(function(){ clone._seeking = false; }, 350);
     };
     try{
-      var p = el.play();
+      var p = clone.play();
       if(p && p.then) p.then(function(){ done(true); }).catch(function(){ done(false); });
       else done(true);
     }catch(e){ done(false); }
+    return true;
+  }
+  function poolHasUsable(key){
+    return soundPools[key].some(function(clone){
+      return clone._ready || clone._priming || clone._playing;
+    });
   }
   // 保活循环：40Hz、音量只有满格的千分之一点五，手机喇叭放不出来、听不见，
   // 但它一直在播，iPhone 就不会让音频通道休眠，下一声不用重新唤醒。
@@ -688,15 +724,22 @@
     var now = Date.now();
     if(now - lastUnlockBatchAt < 80) return; // 同一下手势的多个事件只解锁一批
     lastUnlockBatchAt = now;
-    // 下一个要响的落子音排最前面先热好，松手那一刻直接出声
+    // 下一个要响的落子音排最前面先备好，松手那一刻直接出声。
+    // 一批最多预热三个：同时起播太多，iPhone 容易互相顶掉。
     var order = ["place" + (placeNoteIdx % PLACE_FREQS.length)].concat(SOUND_ORDER);
-    var batch = 0;
-    for(var i = 0; i < order.length && batch < 5; i++){
-      var key = order[i];
-      if(!soundUnlocked[key] && !soundEls[key]._unlocking && !soundEls[key]._realPlaying){
-        unlockSound(key);
-        batch++;
-      }
+    var batch = 0, i, j, pool;
+    // 第一轮：每个音效先保证有一个能出声的播放器
+    for(i = 0; i < order.length && batch < 3; i++){
+      if(poolHasUsable(order[i])) continue;
+      pool = soundPools[order[i]];
+      for(j = 0; j < pool.length; j++)
+        if(unlockClone(pool[j])){ batch++; break; }
+    }
+    // 第二轮：都解锁了，再把轮换用的备用播放器也备好
+    for(i = 0; i < order.length && batch < 3; i++){
+      pool = soundPools[order[i]];
+      for(j = 0; j < pool.length && batch < 3; j++)
+        if(unlockClone(pool[j])) batch++;
     }
   }
   // 按下、松手、点击都尝试解锁：iOS 有时只认松手/点击那一下，
@@ -712,9 +755,11 @@
   function stopAllSounds(){
     stopWarmLoop();
     SOUND_ORDER.forEach(function(key){
-      var el = soundEls[key];
-      el._realPlaying = false;
-      try{ el.pause(); el.currentTime = 0; }catch(e){}
+      soundPools[key].forEach(function(clone){
+        clone._playing = false;
+        clone._priming = false;
+        try{ clone.pause(); clone.currentTime = 0; }catch(e){}
+      });
     });
   }
   // 切后台/切别的软件那一刻停掉声音，不占着会话，别的软件音量不受影响；
@@ -723,7 +768,15 @@
   document.addEventListener("visibilitychange", function(){
     if(document.hidden) stopAllSounds();
     else{
-      SOUND_ORDER.forEach(function(key){ soundUnlocked[key] = false; });
+      audioGen++; // 后台前没结束的预热结果作废，免得误以为已解锁
+      SOUND_ORDER.forEach(function(key){
+        soundPools[key].forEach(function(clone){
+          clone._ready = false;
+          clone._playing = false;
+          clone._priming = false;
+          clone._seeking = false;
+        });
+      });
       startWarmLoop(); // 回到前台先把通道唤醒，按下拿起时通道已经醒着
     }
   });
@@ -733,31 +786,66 @@
 
   function playSound(key){
     if(muted || !audioReady) return;
-    var el = soundEls[key];
-    if(!el) return;
-    try{
-      el._realPlaying = true;
-      soundUnlocked[key] = true; // 真声能在手势里响，这个播放器就算解锁了
-      el.muted = false;
-      el.volume = 1;
-      // 播放器平时就停在 0 秒处备好，直接播；只有它还没放完又要响
-      // （快速连放同一声）才拨回 0——每次都定位正是 iPhone 上延迟的来源
-      if(!el.paused && !el.ended && el.currentTime > 0.02){
-        try{ el.currentTime = 0; }catch(e){}
+    var pool = soundPools[key];
+    if(!pool) return;
+    var clone = null, seekFirst = false, i, c;
+    // 1) 首选：已解锁、停在 0 秒备好的，直接播，不定位不重播
+    for(i = 0; i < pool.length && !clone; i++){
+      c = pool[i];
+      if(c._ready && c.paused && !c._playing && !c._priming && !c._seeking && c.currentTime < 0.03)
+        clone = c;
+    }
+    // 2) 正在静音预热的：取消静音让它直接响，不定位
+    //    （快速放下时预热可能还没结束，定位重播正是没声的来源）
+    for(i = 0; i < pool.length && !clone; i++)
+      if(pool[i]._priming) clone = pool[i];
+    // 3) 已解锁但还在归零定位/停在半截的
+    for(i = 0; i < pool.length && !clone; i++){
+      c = pool[i];
+      if(c._ready && c.paused && !c._playing){
+        clone = c;
+        seekFirst = !c._seeking && c.currentTime >= 0.03;
       }
-      var p = el.play();
+    }
+    // 4) 还没解锁的：直接试播，手势里通常能播，播成就算解锁
+    for(i = 0; i < pool.length && !clone; i++){
+      c = pool[i];
+      if(c.paused && !c._playing){ clone = c; seekFirst = c.currentTime >= 0.03; }
+    }
+    // 5) 全在响（同一声连着来）：拿第一个拨回 0 重播
+    if(!clone){ clone = pool[0]; seekFirst = true; }
+    try{
+      clone._playing = true;
+      clone._ready = true; // 真声能在手势里响，这个播放器就算解锁了
+      clone.muted = false;
+      clone.volume = 1;
+      if(seekFirst){ try{ clone.currentTime = 0; }catch(e){} }
+      var p = clone.play();
       if(p && p.catch) p.catch(function(){
-        el._realPlaying = false;
-        soundUnlocked[key] = false; // 下一次按下重新解锁
+        clone._playing = false;
+        clone._ready = false; // 下一次按下重新解锁
       });
-      startWarmLoop(); // 真声之后再保活，不挡这一声
-    }catch(e){ el._realPlaying = false; }
+    }catch(e){ clone._playing = false; }
+    // 保活只续期，绝不在真声起播的同一刻启动它：
+    // iPhone 有时会把刚起播的真声顶掉，有的方块就没声音了。
+    // 保活的启动只在手势里做（ensureAudio）。
+    if(!warmEl.paused){
+      clearTimeout(warmTimer);
+      warmTimer = setTimeout(stopWarmLoop, 60000);
+    }
   }
-  // 拿起方块不出声（用户要求去掉）：按下时只静音热好下一个落子播放器，
-  // 通道和播放器都醒着，松手落子的声音才来得快
+  // 拿起方块不出声（用户要求去掉）：按下时只确认下一个落子音
+  // 有备好的播放器。有就什么都不做——多余的预热会和松手的真声打架；
+  // 没有才静音预热一个，拖动这段时间足够它就绪。
   function primeNextPlace(){
     if(muted || !audioReady) return;
-    unlockSound("place" + (placeNoteIdx % PLACE_FREQS.length), true);
+    var pool = soundPools["place" + (placeNoteIdx % PLACE_FREQS.length)];
+    var usable = pool.some(function(clone){
+      return clone._priming || (clone._ready && clone.paused && !clone._playing);
+    });
+    if(usable) return;
+    for(var i = 0; i < pool.length; i++)
+      if(unlockClone(pool[i])) break;
   }
   function sndPlace(){
     playSound("place" + (placeNoteIdx % PLACE_FREQS.length));
