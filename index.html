@@ -47,23 +47,37 @@
     --shadow:0 22px 48px rgba(6,10,34,.5);
     --slot:linear-gradient(165deg,rgba(255,255,255,.11),rgba(255,255,255,.05));
     --slot-edge:rgba(255,255,255,.15);
+    /* 整屏高度：浏览器里用 100dvh（跟着地址栏伸缩，看到多少是多少）。
+       但从主屏幕图标打开（独立模式）时 iOS 有个毛病：100dvh/100svh
+       会把状态栏那截（灵动岛机型 59pt）扣掉，页面比屏幕短一截，
+       底部就露一条黑边——渐变刷多满都盖不住，因为那条在页面之外。
+       独立模式里 100vh 才是整块屏幕，所以下面只在独立模式换成它；
+       浏览器里 100vh 会比可见区高（地址栏那截），不能跟着换。 */
+    --app-h:100dvh;
+  }
+  html.standalone{--app-h:100vh}
+  @media (display-mode:standalone),(display-mode:fullscreen){
+    :root{--app-h:100vh}
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  /* 全屏无断层：底色渐变不刷在 body 上——body 高度（100dvh）
-     在主屏幕独立模式/安全区下会比整块屏幕短一截，body 一结束
+  /* 全屏无断层：底色渐变不刷在 body 上——body 一结束
      就露出 html 的纯色，屏幕上下就出现一条横向断层线。
      渐变改刷到下面 body::before 那层 fixed 背景上，它永远盖满
      整个视口；html 只留一层同色系渐变兜底上下拉动露出的区域。 */
   html{
-    margin:0;padding:0;height:100%;overflow:hidden;
+    margin:0;padding:0;height:100%;height:var(--app-h);overflow:hidden;
     background:linear-gradient(180deg,#4258a3 0%,#33478c 34%,#27366e 62%,#1b2650 100%);
+    /* 独立模式启动时页面要约一秒才长满整屏，长满前底部露出的
+       那条系统拿 html 的纯色来刷——给它渐变最底下的颜色，
+       露出来也是深蓝、和背景连成一片，不再是纯黑一条。 */
+    background-color:#1b2650;
   }
   body{
     margin:0;padding:0;
     font-family:ui-rounded,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
     color:var(--ink);
     background:transparent;
-    height:100vh;height:100svh;height:100dvh;
+    height:100vh;height:100svh;height:var(--app-h);
     user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
     overscroll-behavior:none;
     overflow:hidden;
@@ -101,7 +115,7 @@
   .wrap{
     position:relative;z-index:1;
     width:100%;max-width:600px;margin:0 auto;
-    height:100vh;height:100svh;height:100dvh;
+    height:100vh;height:100svh;height:var(--app-h);
     padding:calc(10px + env(safe-area-inset-top, 0px)) 10px
       max(10px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
     display:flex;flex-direction:column;align-items:stretch;gap:10px;
@@ -144,7 +158,7 @@
     container-type:size;
   }
   .board{
-    width:min(100%,560px,calc(100dvh - 310px));
+    width:min(100%,560px,calc(var(--app-h) - 310px));
     width:min(100cqw,100cqh,560px);
     aspect-ratio:1/1;
     background:var(--board);border-radius:23px;padding:6px;
@@ -265,7 +279,7 @@
     flex:none;display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;
   }
   .slot{
-    height:clamp(118px,17dvh,154px);border-radius:21px;
+    height:clamp(118px,calc(var(--app-h)*.17),154px);border-radius:21px;
     background:var(--slot);border:1.5px solid var(--slot-edge);
     box-shadow:0 10px 24px rgba(8,12,40,.3), inset 0 1px 0 rgba(255,255,255,.14),
       inset 0 -14px 24px rgba(10,16,50,.22);
@@ -328,7 +342,7 @@
 
   /* ---------- 游戏结束 ---------- */
   .overlay{
-    position:fixed;inset:0;z-index:60;display:none;
+    position:fixed;left:0;right:0;top:0;height:var(--app-h);z-index:60;display:none;
     background:rgba(10,16,40,.6);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
     align-items:center;justify-content:center;padding:20px;
     padding-bottom:max(20px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
@@ -362,7 +376,7 @@
      手势，顺便把声音通道唤醒，进游戏拖第一个方块就有声音，
      不用先点空白。 */
   .start-overlay{
-    position:fixed;inset:0;z-index:70;display:flex;
+    position:fixed;left:0;right:0;top:0;height:var(--app-h);z-index:70;display:flex;
     background:rgba(10,16,40,.5);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
     align-items:center;justify-content:center;padding:20px;
     padding-bottom:max(20px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
