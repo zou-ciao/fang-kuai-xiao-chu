@@ -555,17 +555,24 @@
     "place1", "clear1", "bad", "place2",
     "clear2", "place3", "clear3", "place4", "place5", "over"];
 
-  // AudioContext 打开页面就建好（挂起等待第一次触摸唤醒）。
-  // latencyHint 尽量要最小的硬件缓冲：先试 0 秒，不认再退到 interactive。
+  // AudioContext 打开页面先建一个（挂起状态），只为拿到硬件采样率、
+  // 把音效按这个采样率合成好。真正出声的上下文在第一次手指碰到屏幕时
+  // 于手势里重建（见 resumeCtx 的 needsRebuild）：iOS 上手势之前建的
+  // 上下文经常唤不醒、或醒了也不出声，刷新页面后尤其如此，这是之前
+  // “刷新后没声音”的一个源头。
+  // latencyHint 用 interactive 要最小的硬件缓冲，延迟最低。
   var AudioCtor = window.AudioContext || window.webkitAudioContext;
   var actx = null, masterGain = null, soundBuffers = {}, activeSources = [];
-  if(AudioCtor){
-    var hintTries = [{ latencyHint: 0 }, { latencyHint: "interactive" }, null];
-    for(var hi = 0; hi < hintTries.length && !actx; hi++){
-      try{ actx = hintTries[hi] ? new AudioCtor(hintTries[hi]) : new AudioCtor(); }
-      catch(e){ actx = null; }
+  function createCtx(){
+    if(!AudioCtor) return null;
+    var hintTries = [{ latencyHint: "interactive" }, null];
+    for(var hi = 0; hi < hintTries.length; hi++){
+      try{ return hintTries[hi] ? new AudioCtor(hintTries[hi]) : new AudioCtor(); }
+      catch(e){ /* 换下一种建法 */ }
     }
+    return null;
   }
+  actx = createCtx();
   // 音效直接按硬件采样率合成，播放时不用重采样，少一层处理就少一点延迟
   var PCM_SR = actx ? actx.sampleRate : 22050;
 
@@ -636,7 +643,10 @@
 
   // 音效缓冲区装进上下文。主音量直通，不加压缩器
   // （以前压缩器把声音压到几乎听不见）。
-  if(actx){
+  // 上下文重建时再装一遍：PCM 已在内存里，拷贝一遍只要几毫秒。
+  function attachBuffers(){
+    masterGain = null; soundBuffers = {};
+    if(!actx) return false;
     try{
       masterGain = actx.createGain();
       masterGain.gain.value = 0.95;
@@ -648,14 +658,18 @@
         else buffer.getChannelData(0).set(pcm);
         soundBuffers[key] = buffer;
       });
+      return true;
     }catch(e){
-      actx = null; masterGain = null; soundBuffers = {};
+      masterGain = null; soundBuffers = {};
+      return false;
     }
   }
+  if(actx && !attachBuffers()) actx = null;
 
-  // 保活音源：25Hz、音量只有满格的万分之八，听不见也摸不着，
-  // 但它一直在播，音频硬件就保持上电、通道不休眠，落子声不用
-  // 等硬件启动。手指按下的第一时间启动（见 primeAudio），
+  // 保活音源：25Hz、音量只有满格的千分之四，手机喇叭放不出这个
+  // 频率、耳机里也听不见，但它一直在播，音频硬件就保持上电、通道
+  // 不休眠，落子声不用等硬件启动。音量太低时 iOS 会当成静音不激活
+  // 通道，所以不能再低了。手指按下的第一时间启动（见 primeAudio），
   // 只在玩的时候开，停的时机见 releaseAudioSession。
   var keepAliveSrc = null, keepAliveBuf = null;
   function startKeepAlive(){
@@ -666,7 +680,7 @@
         keepAliveBuf = actx.createBuffer(1, len, sr);
         var data = keepAliveBuf.getChannelData(0);
         for(var i = 0; i < len; i++)
-          data[i] = Math.sin(2 * Math.PI * 25 * i / sr) * 0.0008;
+          data[i] = Math.sin(2 * Math.PI * 25 * i / sr) * 0.004;
       }
       var src = actx.createBufferSource();
       src.buffer = keepAliveBuf;
@@ -696,25 +710,6 @@
         navigator.audioSession.type = on ? "playback" : "auto";
     }catch(e){}
   }
-  var resumePending = false, resumeSeq = 0;
-  function resumeCtx(){
-    if(!actx || actx.state === "running" || resumePending) return;
-    resumePending = true;
-    audioDebug.resumes++;
-    var seq = ++resumeSeq;
-    var done = function(){
-      if(seq !== resumeSeq) return;
-      resumePending = false;
-      // 唤醒途中已经切走/关声音了：醒来立刻再挂起，不占会话
-      if(!audioWanted) suspendCtx();
-    };
-    setTimeout(function(){ if(seq === resumeSeq) resumePending = false; }, 900);
-    try{
-      var p = actx.resume();
-      if(p && p.then) p.then(done, done);
-      else done();
-    }catch(e){ done(); }
-  }
   function suspendCtx(){
     if(!actx || actx.state !== "running") return;
     try{
@@ -729,6 +724,56 @@
       try{ src.stop(0); }catch(e){}
       try{ src.disconnect(); }catch(e){}
     });
+  }
+  // 上下文要不要换新的：页面打开时建的那个（手势之前建的，iOS 上
+  // 可能唤不醒）第一次触摸时换；被系统打断（interrupted，如切后台、
+  // 刷新、来电后回来）或唤醒悬着没成功时，下一次触摸时在手势里换。
+  // 在手势里新建上下文并立刻 resume，是 iOS 上最可靠的解锁方式。
+  var needsRebuild = true;
+  function rebuildContext(){
+    if(!AudioCtor) return;
+    var old = actx;
+    stopKeepAlive();
+    stopActiveSources();
+    actx = createCtx();
+    keepAliveBuf = null; // 缓冲区绑在旧上下文上，换新上下文要重做
+    needsRebuild = false;
+    if(actx && !attachBuffers()) actx = null;
+    if(old && old !== actx){
+      try{
+        var p = old.close();
+        if(p && p.catch) p.catch(function(){});
+      }catch(e){}
+    }
+  }
+  function resumeCtx(){
+    if(!actx) return;
+    if(actx.state === "interrupted" || actx.state === "closed" || needsRebuild){
+      rebuildContext();
+      if(!actx) return;
+    }
+    if(actx.state === "running") return;
+    audioDebug.resumes++;
+    var ctx = actx;
+    try{
+      var p = ctx.resume();
+      if(p && p.then) p.then(function(){
+        // 唤醒途中已经切走/关声音了：醒来立刻再挂起，不占会话
+        if(actx === ctx && !audioWanted) suspendCtx();
+      }, function(){
+        if(actx === ctx) needsRebuild = true;
+      });
+    }catch(e){ needsRebuild = true; }
+    // 这次唤醒若没成功（iOS 上手指按下不算有效手势时，resume 会悬着
+    // 不回来也不报错），700ms 后标记待重建，下一次触摸换新上下文。
+    // 关键：绝不能用“正在唤醒”的标志挡住后面的唤醒——以前按下时发起
+    // 的 resume 悬着，松手落子时真正的唤醒被挡掉，快速拖放永远解锁
+    // 不了；没刷新前靠点按/慢拖解锁过所以有声，刷新后就一直没声。
+    // 现在每次触摸都无条件再唤醒一次，重复调用 resume 是安全的。
+    setTimeout(function(){
+      if(actx === ctx && ctx.state !== "running" && audioWanted)
+        needsRebuild = true;
+    }, 700);
   }
 
   /* ---- 备用通道：没有 Web Audio 的老浏览器才用 <audio> 播放器 ----
@@ -898,7 +943,7 @@
     audioWanted = true;
     setSessionPlayback(true);
     if(actx){ resumeCtx(); startKeepAlive(); }
-    else unlockFallbackBatch();
+    if(!actx) unlockFallbackBatch(); // 重建失败时退到备用通道
     armIdleStop();
   }
   ["pointerdown", "touchstart"].forEach(function(ev){
@@ -906,10 +951,13 @@
   });
   // 按下、松手、点击都尝试唤醒：iOS 有时只认松手/点击那一下，
   // 拖放时松手不会产生 click，所以 pointerup/touchend 也要挂。
-  // 拖动中的松手跳过，finishDrag 会在落子声之后自己调用 ensureAudio。
+  // 拖动中的松手也不能跳过：document 的监听比 window 上的落子处理
+  // 先执行，松手这一刻先把通道唤醒，紧接着的落子声才不迟到、不丢失。
+  // （只有备用 <audio> 通道跳过，免得静音预热和落子声抢管线。）
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
     document.addEventListener(ev, function(){
-      if((ev === "pointerup" || ev === "touchend") && typeof drag !== "undefined" && drag) return;
+      if((ev === "pointerup" || ev === "touchend") && !actx &&
+         typeof drag !== "undefined" && drag) return;
       ensureAudio();
     }, { passive: true });
   });
@@ -918,7 +966,15 @@
     else if(audioReady && !muted) ensureAudio(); // 回到前台先唤醒，按下时通道已醒着
   });
   window.addEventListener("pagehide", releaseAudioSession);
-  window.addEventListener("blur", releaseAudioSession);
+  // 从浏览器缓存里恢复页面（后退/刷新走缓存时脚本不重跑）：
+  // pagehide 时已交还会话，这里重新唤醒；上下文若被系统打断，
+  // ensureAudio 里的 resumeCtx 会换新上下文，下一次触摸即可出声。
+  window.addEventListener("pageshow", function(e){
+    if(e.persisted && audioReady && !muted && !document.hidden) ensureAudio();
+  });
+  // 不在 blur 时交还会话：点地址栏、弹系统框都会 blur 但人还在页面里，
+  // 挂起后再唤醒正是第一声延迟的来源。切到别的软件时 visibilitychange
+  // 和 pagehide 一定会触发，交还照样及时，别的软件音量不受影响。
   window.addEventListener("focus", function(){
     if(audioReady && !muted && !document.hidden) ensureAudio();
   });
@@ -931,9 +987,10 @@
     audioDebug.lastKey = key;
     audioDebug.lastPlayAt = performance.now();
     if(actx && actx.state !== "closed" && soundBuffers[key]){
-      audioDebug.lastState = actx.state;
       setSessionPlayback(true);
-      resumeCtx(); // 万一还挂起着（刚打开就快速放下），立刻唤醒
+      resumeCtx(); // 万一还挂起着（刚打开就快速放下），立刻唤醒；被打断则换新上下文
+      if(!actx || !soundBuffers[key]){ fallbackPlay(key); return; }
+      audioDebug.lastState = actx.state;
       var src = actx.createBufferSource();
       src.buffer = soundBuffers[key];
       src.connect(masterGain);
@@ -976,6 +1033,7 @@
       contextState: actx ? actx.state : "fallback",
       sessionType: (navigator.audioSession && navigator.audioSession.type) || "",
       keepAliveOn: !!keepAliveSrc,
+      needsRebuild: needsRebuild,
       sampleRate: actx ? actx.sampleRate : 0,
       baseLatencyMs: actx && actx.baseLatency ? Math.round(actx.baseLatency * 1000) : 0,
       outputLatencyMs: actx && actx.outputLatency ? Math.round(actx.outputLatency * 1000) : 0,
@@ -1787,15 +1845,16 @@
       renderTray(false);
       ensureAudio();
     } else if(!cancelled && d.valid && d.origin){
-      // 先放下出声，再清预览和幽灵：松手到声音之间不做任何 DOM 操作
+      // 松手这个手势里先唤醒通道，再放下出声：唤醒排在声音前面，
+      // 第一声不用等通道启动；之后不做 DOM 操作拖慢出声
+      ensureAudio();
       if(!placePiece(d.index, d.origin.r, d.origin.c)) clearPreview(); // 内部先出声再重绘，并清预览
       d.ghost.remove();
-      ensureAudio(); // 趁松手这个手势确认通道醒着，声音已排好不会被顶掉
     } else {
       clearPreview();
       // 放不下不惩罚：方块轻轻飞回托盘（落点对准托盘里的原尺寸原位置）
-      if(!cancelled) sndBad();
       ensureAudio();
+      if(!cancelled) sndBad();
       var target = d.srcEl.getBoundingClientRect();
       var contentW = target.width - 20, contentH = target.height - 20;
       var tx = (target.left + 10) - (d.ghostW - contentW)/2;
@@ -1856,14 +1915,14 @@
   });
   boardEl.addEventListener("pointerdown", function(e){
     primeAudio();
-    if(selected < 0 || locked || gameOver){ ensureAudio(); return; }
+    ensureAudio(); // 先唤醒再落子出声，第一声不迟到
+    if(selected < 0 || locked || gameOver) return;
     var piece = pieces[selected];
     var o = originForCell(piece, boardCellFromEvent(e));
     if(!placePiece(selected, o.r, o.c)){
       sndBad();
       buzz(30);
     }
-    ensureAudio();
   });
 
   /* ---------- 键盘 ---------- */
@@ -1877,7 +1936,10 @@
   }
   document.addEventListener("keydown", function(e){
     ensureAudio();
-    if(gameOver){ if(e.key === "Enter" || e.key === " ") newGame(); return; }
+    if(gameOver){
+      if(e.key === "Enter" || e.key === " "){ e.preventDefault(); newGame(); }
+      return;
+    }
     if(e.key >= "1" && e.key <= "3"){
       var i = +e.key - 1;
       if(pieces[i] && !pieces[i].used){
@@ -1894,6 +1956,7 @@
     else if(e.key === "ArrowLeft") kbOrigin.c = Math.max(-piece.shape.wd+1, kbOrigin.c-1);
     else if(e.key === "ArrowRight") kbOrigin.c = Math.min(N-1, kbOrigin.c+1);
     else if(e.key === "Enter" || e.key === " "){
+      e.preventDefault(); // 别让回车/空格顺带触发刚点过的按钮（会误关声音）
       if(!placePiece(selected, kbOrigin.r, kbOrigin.c)) sndBad();
       return;
     }
@@ -1910,8 +1973,8 @@
     document.getElementById("soundWaves").style.display = muted ? "none" : "";
     document.getElementById("soundMute").style.display = muted ? "" : "none";
     soundBtn.setAttribute("aria-label", muted ? "打开声音" : "关闭声音");
-    // 打开声音要在点击手势内先解锁播放器，再发提示音
-    if(!muted){ primeAudio(); sndSpawn(); ensureAudio(); }
+    // 打开声音要在点击手势内先解锁通道，再发提示音
+    if(!muted){ primeAudio(); ensureAudio(); sndSpawn(); }
   });
   var restartBtn = document.getElementById("restartBtn");
   var restartArmed = false, restartTimer = null;
