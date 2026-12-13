@@ -504,17 +504,19 @@
   //    每个音效按硬件采样率合成好、装进内存缓冲区，保活音源和解锁
   //    音源也预先排好。松手落子只是把现成的缓冲区立刻播出去，
   //    不解码、不定位、不重采样、不等就绪。
-  // 2) iPhone 上手指按下（touchstart/pointerdown）不算能解锁声音
-  //    的手势，只有松手（pointerup/touchend）和点击才算。所以
-  //    按下时先把音频会话设成 playback 并试着 resume（桌面浏览器
-  //    按下就能醒），真正的解锁在松手那一刻：捕获阶段先设会话、
-  //    resume、并在手势里真正启动一个无声帧——iOS 只认 resume
-  //    不够，必须有音源在手势里启动过才肯出声。以前把无声帧
-  //    提前在打开页面时排好、松手时不再启动，拖放就一直解锁
-  //    不了，非要点一次空白（走另一条重建通道的路）才有声。
+  // 2) iPhone 上只有松手（pointerup/touchend）和点击才算能解锁
+  //    声音的手势，手指按下（touchstart/pointerdown）和拖动都不算，
+  //    震动用的程序化 click 也不算。在这些不算数的时机里反复
+  //    resume，唤醒会悬着卡住，拖放松手那次真正的解锁也被拖累，
+  //    表现就是拖方块一直没声、点一次空白才有声。所以按下和拖动
+  //    时只做准备（设 playback 会话、启动一段近乎无声的真实音源、
+  //    保活），绝不 resume；resume 只在松手/点击/按键这些有效
+  //    手势里调用，捕获阶段先解锁，紧接着落子声发出去。
   // 3) 松手落子的声音在捕获阶段的 pointerup 里就发出去，比落子
-  //    处理和画面重绘都早；通道醒着就排在当前时刻直接响，还没
-  //    醒就排队，醒来的瞬间立刻补播，不人为加等待。
+  //    处理和画面重绘都早；通道还没醒也把落子声的音源在松手
+  //    手势里直接排进通道（排在冻结的当前时刻），通道醒来的
+  //    瞬间它就响，不等 resume 的回调再补播。1.5 秒还没醒就
+  //    把这一声撤掉，免得之后点空白时旧声音突然冒出来。
   // 4) 不再用 <audio> 循环播放器保活：它按下时才启动媒体管线、抢占
   //    并重配音频通道，第一声要排队。
   //
@@ -528,11 +530,11 @@
   var audioWanted = false; // 现在是否应该占着音频会话
   var placeNoteIdx = 0; // 下一个落子音的序号
   var audioDebug = { plays: 0, lastKey: "", lastState: "", resumes: 0, lastPlayAt: 0, lastUpAt: 0 };
-  // 通道还没醒时要播的声音先排在这里，醒来的瞬间立刻播。
-  // 这是“刚打开放第一个方块没声音”的根源：第一下拖放时通道还在
-  // 唤醒途中，落子声在挂起状态下发出去会被 iOS 吞掉（或时钟一跳
-  // 就排到了过去），后面通道醒着了就都正常。排队等醒，第一声不丢。
+  // 通道还没醒时，落子声的音源先排进冻结的通道（pendingScheduled），
+  // 醒来瞬间直接响；实在排不进去的声音才进 pendingSounds 队列补播。
   var pendingSounds = [];
+  var pendingScheduled = [];
+  var lastActivationAt = -10000; // 最近一次有效手势（松手/点击/按键）的时刻
 
   // 全部音效的音符表 [频率, 延迟秒, 时长秒, 波形, 音量]。
   // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳；
@@ -665,7 +667,15 @@
       masterGain = actx.createGain();
       masterGain.gain.value = 0.95;
       masterGain.connect(actx.destination);
-      unlockBuf = actx.createBuffer(1, 1, actx.sampleRate); // 解锁音源的缓冲区也预先备好
+      // 解锁音源预先备好：60ms、音量只有满格千分之一点五的真实
+      // 波形，听不见，但不是一采样点的空帧——空帧会被 iOS 当成
+      // 没启动过音源，解锁不算数。
+      var ulen = Math.max(2048, Math.floor(actx.sampleRate * 0.06));
+      unlockBuf = actx.createBuffer(1, ulen, actx.sampleRate);
+      var udata = unlockBuf.getChannelData(0);
+      for(var ui = 0; ui < ulen; ui++)
+        udata[ui] = Math.sin(2 * Math.PI * 880 * ui / actx.sampleRate) *
+          0.0015 * Math.sin(Math.PI * ui / ulen);
       SOUND_ORDER.forEach(function(key){
         var pcm = pcmByKey[key];
         var buffer = actx.createBuffer(1, pcm.length, PCM_SR);
@@ -744,6 +754,8 @@
     }catch(e){}
   }
   function stopActiveSources(){
+    pendingScheduled.forEach(function(rec){ clearTimeout(rec.timer); });
+    pendingScheduled = [];
     var list = activeSources;
     activeSources = [];
     list.forEach(function(src){
@@ -780,14 +792,11 @@
       if(!actx) return;
     }
     if(actx.state === "running"){ flushPendingSounds(); return; }
-    // 每一次手势事件都无条件再 resume 一次，绝不去重、绝不设
-    // “正在唤醒”的标志挡后面的调用：iPhone 上按下那次 resume
-    // 不在有效手势里、会悬着不回来，松手那次才是真正能解锁的，
-    // 以前 250ms 去重把松手的 resume 挡掉，快速拖放就永远没声。
-    // 重复调用 resume 是安全的，通道醒了上面的判断就直接返回。
-    // 也不再因为 resume 悬着就标记重建：按下悬着是正常现象，
-    // 松手在有效手势里 resume + 启动无声帧就能解锁同一个通道，
-    // 重建只留给被系统打断（interrupted）或 resume 真报错时。
+    // 只在有效手势里走到这里（见 isActivationEvent），每一次都
+    // 无条件再 resume，绝不去重：pointerup、touchend、click 会
+    // 接连到达，哪一次被 iOS 认了就解锁。通道醒了上面的判断
+    // 直接返回。重建只留给被系统打断（interrupted）或 resume
+    // 真报错时，常规拖放不重建。
     audioDebug.resumes++;
     var ctx = actx;
     try{
@@ -804,20 +813,29 @@
     }catch(e){ needsRebuild = true; }
   }
 
-  // 在手势里真正启动一帧听不见的声音，是 iOS 解锁的硬条件：
-  // 只 resume 不够，必须有音源在有效手势（松手/点击）里启动过。
-  // 所以通道没醒时每一次手势事件都启动一帧，绝不能提前在打开
-  // 页面时排好就当解锁过了——那正是“拖第一个方块没声、点一下
-  // 空白才有声”的原因。通道醒了就不用再启动。
-  function unlockTick(){
+  // 在手势里真正启动一段听不见的声音，是 iOS 解锁的硬条件：
+  // 只 resume 不够，必须有音源启动过。按下时先启动一段排进
+  // 冻结的通道，松手/点击时再启动一段，通道醒来它们一起播掉
+  // （音量千分之一点五，听不见）。通道醒了就不用再启动。
+  var pendingTicks = 0, lastTickAt = -10000;
+  function unlockTick(force){
     if(!actx || !masterGain || actx.state === "running") return;
+    // 按下时多个监听会连着排无声段，限速并封顶：通道一直没醒时
+    // 排太多，解锁瞬间叠在一起会冒出一声轻响。松手/点击那次
+    // force，不受限速影响。
+    var now = performance.now();
+    if(pendingTicks >= 3) return;
+    if(!force && now - lastTickAt < 150) return;
+    lastTickAt = now;
     audioDebug.ticks = (audioDebug.ticks || 0) + 1;
     try{
       var s = actx.createBufferSource();
-      s.buffer = unlockBuf || actx.createBuffer(1, 1, actx.sampleRate);
+      s.buffer = unlockBuf || actx.createBuffer(1, 2048, actx.sampleRate);
       s.connect(masterGain);
+      pendingTicks++;
+      s.onended = function(){ pendingTicks--; try{ s.disconnect(); }catch(e){} };
       s.start(actx.currentTime);
-    }catch(e){}
+    }catch(e){ pendingTicks = Math.max(0, pendingTicks - 1); }
   }
   // 页面打开只把保活音源排进挂起的上下文：时间线冻结时它不会被
   // 消耗，第一次 resume 的瞬间就开始播，硬件上电和唤醒同时进行。
@@ -827,7 +845,7 @@
   // 不人为加等待。绝不排到 0——通道刚醒时时钟可能已经跳过去了，
   // 排在过去的声音会被整段跳过，这正是第一声消失的一种方式。
   function startSoundNow(key){
-    if(!actx || !soundBuffers[key]) return;
+    if(!actx || !soundBuffers[key]) return null;
     var src = actx.createBufferSource();
     src.buffer = soundBuffers[key];
     src.connect(masterGain);
@@ -839,6 +857,33 @@
     };
     try{ src.start(actx.currentTime); }
     catch(e){ try{ src.start(); }catch(e2){} }
+    return src;
+  }
+  // 通道还没醒时把这一声直接排进冻结的通道：排在冻结的当前
+  // 时刻，resume 成功、时钟一走它就响，不等回调补播。1.5 秒
+  // 还没醒说明这次手势没被认，把这一声撤掉，免得之后点空白
+  // 解锁时旧的落子声突然冒出来；下一次落子会重新排。
+  function scheduleSoundWhileSuspended(key){
+    var src = startSoundNow(key);
+    if(!src) return false;
+    var rec = { src: src, timer: null };
+    pendingScheduled.push(rec);
+    var prevEnded = src.onended;
+    src.onended = function(){
+      clearTimeout(rec.timer);
+      var idx = pendingScheduled.indexOf(rec);
+      if(idx >= 0) pendingScheduled.splice(idx, 1);
+      if(prevEnded) prevEnded();
+    };
+    rec.timer = setTimeout(function(){
+      var idx = pendingScheduled.indexOf(rec);
+      if(idx >= 0) pendingScheduled.splice(idx, 1);
+      if(actx && actx.state !== "running"){
+        try{ src.stop(0); }catch(e){}
+        try{ src.disconnect(); }catch(e){}
+      }
+    }, 1500);
+    return true;
   }
   // 通道醒来时调用：先播掉排队的声音（保活音源预排时就已在播，
   // 不用重启，重启的活堵在第一声前面只会让它更迟）。
@@ -1006,61 +1051,87 @@
     suspendCtx();
   }
   function stopAllSounds(){ releaseAudioSession(); }
-  // 手指碰到屏幕和松手的第一时间（捕获阶段，比拿起/落子的处理
-  // 还早）就解锁：先把会话设成 playback，再 resume，再在手势里
-  // 启动无声帧。按下那次在 iPhone 上不算有效手势、可能解锁不了，
-  // 但桌面浏览器按下就能醒，拖动期间通道先热着；松手那次是有效
-  // 手势，捕获阶段先解锁，紧接着落子声发出去，醒来瞬间补播。
-  // 保活音源打开页面时已预排，醒来即播，硬件同时上电。
-  function primeAudio(){
+  // 哪些事件算能解锁声音的有效手势：触摸的松手（pointerup/
+  // touchend）、点击、按键、鼠标按下。手指按下和拖动不算，
+  // 程序化触发的 click（震动开关）也不算——在这些时机 resume
+  // 只会让唤醒悬着卡住，拖放松手那次真正的解锁也被拖累，
+  // 这正是“拖方块没声、点一次空白才有声”的原因。
+  function isActivationEvent(e){
+    if(!e || e.isTrusted === false) return false;
+    if(e.type === "click" || e.type === "touchend" || e.type === "keydown")
+      return e.key !== "Escape";
+    if(e.type === "pointerup") return e.pointerType !== "mouse";
+    if(e.type === "pointerdown") return e.pointerType === "mouse";
+    if(e.type === "mousedown") return true;
+    return false;
+  }
+  // 按下/拖动/回到前台时只做准备，不 resume：设好 playback
+  // 会话、启动一段近乎无声的音源排进冻结的通道、保活就绪，
+  // 松手那一刻 resume 成功，这些立刻一起生效。
+  function prepareAudio(withTick){
     if(muted || document.hidden) return;
+    audioReady = true;
+    audioWanted = true;
+    setSessionPlayback(true);
+    if(withTick !== false) unlockTick();
+    startKeepAlive();
+  }
+  // 松手/点击的第一时间（捕获阶段，比落子处理还早）解锁：
+  // 先设会话，再 resume，再在手势里启动无声段。紧接着的落子声
+  // 排进通道，醒来瞬间就响，不用点空白。
+  function primeAudio(e){
+    if(muted || document.hidden) return;
+    if(e && !isActivationEvent(e)){ prepareAudio(); return; }
+    lastActivationAt = performance.now();
     audioReady = true;
     audioWanted = true;
     setSessionPlayback(true);
     resumeCtx();
-    unlockTick();
+    unlockTick(true);
     startKeepAlive();
   }
-  function ensureAudio(){
+  function ensureAudio(e){
     if(muted || document.hidden) return;
+    if(e && !isActivationEvent(e)){ prepareAudio(); armIdleStop(); return; }
+    lastActivationAt = performance.now();
     audioReady = true;
     audioWanted = true;
     setSessionPlayback(true);
-    if(actx){ resumeCtx(); unlockTick(); startKeepAlive(); }
+    if(actx){ resumeCtx(); unlockTick(true); startKeepAlive(); }
     if(!actx) unlockFallbackBatch(); // 重建失败时退到备用通道
     armIdleStop();
   }
   ["pointerdown", "touchstart", "pointerup", "touchend", "click"].forEach(function(ev){
     document.addEventListener(ev, primeAudio, { passive: true, capture: true });
   });
-  // 按下、松手、点击都尝试唤醒：iOS 有时只认松手/点击那一下，
-  // 拖放时松手不会产生 click，所以 pointerup/touchend 也要挂。
-  // 拖动中的松手也不能跳过：document 的监听比 window 上的落子处理
-  // 先执行，松手这一刻先把通道唤醒，紧接着的落子声才不迟到、不丢失。
-  // （只有备用 <audio> 通道跳过，免得静音预热和落子声抢管线。）
+  // 冒泡阶段再确认一次。拖放松手不会产生 click，所以 pointerup
+  // 和 touchend 都要挂，哪一次被 iOS 认了就解锁；按下和拖动
+  // 只做准备不 resume（见 isActivationEvent）。
+  // （只有备用 <audio> 通道在拖放松手时跳过，免得静音预热和
+  // 落子声抢管线。）
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
-    document.addEventListener(ev, function(){
+    document.addEventListener(ev, function(e){
       if((ev === "pointerup" || ev === "touchend") && !actx &&
          typeof drag !== "undefined" && drag) return;
-      ensureAudio();
+      ensureAudio(e);
     }, { passive: true });
   });
   document.addEventListener("visibilitychange", function(){
     if(document.hidden) releaseAudioSession();
-    else if(audioReady && !muted) ensureAudio(); // 回到前台先唤醒，按下时通道已醒着
+    else if(audioReady && !muted) prepareAudio(false); // 回到前台只做准备，松手/点击时再解锁
   });
   window.addEventListener("pagehide", releaseAudioSession);
   // 从浏览器缓存里恢复页面（后退/刷新走缓存时脚本不重跑）：
-  // pagehide 时已交还会话，这里重新唤醒；上下文若被系统打断，
-  // ensureAudio 里的 resumeCtx 会换新上下文，下一次触摸即可出声。
+  // pagehide 时已交还会话，这里只做准备；上下文若被系统打断，
+  // 下一次松手/点击时 resumeCtx 会换新上下文并解锁。
   window.addEventListener("pageshow", function(e){
-    if(e.persisted && audioReady && !muted && !document.hidden) ensureAudio();
+    if(e.persisted && audioReady && !muted && !document.hidden) prepareAudio(false);
   });
   // 不在 blur 时交还会话：点地址栏、弹系统框都会 blur 但人还在页面里，
   // 挂起后再唤醒正是第一声延迟的来源。切到别的软件时 visibilitychange
   // 和 pagehide 一定会触发，交还照样及时，别的软件音量不受影响。
   window.addEventListener("focus", function(){
-    if(audioReady && !muted && !document.hidden) ensureAudio();
+    if(audioReady && !muted && !document.hidden) prepareAudio(false);
   });
 
   function playSound(key){
@@ -1077,18 +1148,26 @@
         startSoundNow(key); // 通道醒着：立刻播现成的缓冲区，零等待
         return;
       }
-      // 通道还没醒（刚打开放第一个方块就是这种时候）：先把声音
-      // 排队再唤醒，醒来的瞬间 flushPendingSounds 把它播出去。
-      // 以前直接在挂起状态下 start(0)，iOS 把这一声吞了——
-      // 后面通道醒着所以都正常，只有第一声没声音。
-      var queued = { key: key, at: performance.now() };
-      pendingSounds.push(queued);
-      resumeCtx(); // 立刻唤醒；被打断则换新上下文，排队的声音照样补播
-      unlockTick();
+      // 通道还没醒（刚打开放第一个方块就是这种时候）：把这一声
+      // 的音源在当前手势里直接排进冻结的通道，resume 成功、时钟
+      // 一走它就响。以前只排队等 resume 回调再补播，回调不在
+      // 手势里，iOS 不认这一声。被系统打断的通道先换新再排，
+      // 免得排进旧通道被一起关掉。
+      if(actx.state === "interrupted" || actx.state === "closed" || needsRebuild)
+        resumeCtx();
+      var scheduled = actx && soundBuffers[key] &&
+        scheduleSoundWhileSuspended(key);
+      if(!scheduled && actx && soundBuffers[key])
+        pendingSounds.push({ key: key, at: performance.now() });
+      // 只在有效手势刚发生时 resume；定时器里触发的声音（刷新
+      // 新方块、差一格提示）不乱 resume，免得唤醒悬着卡住，
+      // 它们已排进通道，下一次松手/点击解锁时一起响。
+      if(performance.now() - lastActivationAt < 1000){
+        resumeCtx();
+        unlockTick(true);
+      }
       startKeepAlive();
       if(!actx || !soundBuffers[key]){
-        var qi = pendingSounds.indexOf(queued);
-        if(qi >= 0) pendingSounds.splice(qi, 1);
         fallbackPlay(key);
         return;
       }
@@ -1123,6 +1202,8 @@
       sessionType: (navigator.audioSession && navigator.audioSession.type) || "",
       keepAliveOn: !!keepAliveSrc,
       pendingSounds: pendingSounds.length,
+      pendingScheduled: pendingScheduled.length,
+      lastActivationAgoMs: Math.round(performance.now() - lastActivationAt),
       needsRebuild: needsRebuild,
       sampleRate: actx ? actx.sampleRate : 0,
       baseLatencyMs: actx && actx.baseLatency ? Math.round(actx.baseLatency * 1000) : 0,
@@ -1809,10 +1890,9 @@
     if(e.pointerType === "mouse" && e.button !== 0) return;
     if(locked || gameOver || pieces[index].used) return;
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
-    // 拿起不出声：捕获阶段已第一时间唤醒通道，这里只确认一次，
-    // 不连着调三遍唤醒堵住拖动开始。拖动这段时间足够硬件就绪，
-    // 松手放下声音立刻来。
-    ensureAudio();
+    // 拿起不出声：按下只做准备（设会话、排无声段），不 resume，
+    // 松手那一刻才解锁，落子声排进通道醒来就响。
+    ensureAudio(e);
     buzz(12); // 拿起震动
     var piece = pieces[index];
     var m = boardMetrics();
@@ -1907,7 +1987,7 @@
       if(ddx*ddx + ddy*ddy > 9){ // 移动超过 3px 就算拖动，预览立刻跟上
         drag.moved = true;
         drag.lastOriginKey = undefined;
-        ensureAudio();
+        // 拖动中不碰音频：这时 resume 不算有效手势，只会卡住唤醒
       }
     }
     renderDrag();
@@ -1916,7 +1996,12 @@
   // 落子/消除声发出去：声音不等任何 DOM 操作。placePiece 靠
   // soundPlayed 知道声音已发，不会重复播。
   function earlyDropSound(e){
-    if(!drag || e.pointerId !== drag.pointerId || drag.soundPlayed) return;
+    if(!drag || drag.soundPlayed) return;
+    if(e.type === "touchend"){
+      // pointerup 万一没发声，touchend 是 iOS 最认的手势，再补一次
+      if(drag.pointerType !== "touch" || !e.changedTouches ||
+         !e.changedTouches.length) return;
+    } else if(e.pointerId !== drag.pointerId) return;
     if(!drag.moved || !drag.valid || !drag.origin || locked || gameOver || drag.piece.used) return;
     drag.soundPlayed = true;
     audioDebug.lastUpAt = performance.now(); // 检查用：松手到出声的间隔
@@ -1929,6 +2014,7 @@
     }
   }
   document.addEventListener("pointerup", earlyDropSound, { passive:true, capture:true });
+  document.addEventListener("touchend", earlyDropSound, { passive:true, capture:true });
   function onDragUp(e){
     if(drag && e.pointerId === drag.pointerId){
       if(!drag.soundPlayed) audioDebug.lastUpAt = performance.now();
@@ -1952,7 +2038,7 @@
       if(!cancelled) selected = d.wasSelected ? -1 : d.index;
       kbOrigin = null;
       renderTray(false);
-      ensureAudio();
+      if(cancelled) prepareAudio(false); else ensureAudio();
     } else if(!cancelled && d.valid && d.origin){
       // 声音已在松手捕获阶段发出去，这里直接落子重绘；
       // 万一没发（soundPlayed 为假），先唤醒再落子，内部补发声音
@@ -1962,7 +2048,7 @@
     } else {
       clearPreview();
       // 放不下不惩罚：方块轻轻飞回托盘（落点对准托盘里的原尺寸原位置）
-      ensureAudio();
+      if(cancelled) prepareAudio(false); else ensureAudio();
       if(!cancelled) sndBad();
       var target = d.srcEl.getBoundingClientRect();
       var contentW = target.width - 20, contentH = target.height - 20;
@@ -2023,7 +2109,7 @@
     if(!drag && selected >= 0) clearPreview();
   });
   boardEl.addEventListener("pointerdown", function(e){
-    ensureAudio(); // 捕获阶段已唤醒，这里确认后落子出声，第一声不迟到
+    ensureAudio(e); // 触摸按下只做准备；落子声排进通道，松手解锁时响
     if(selected < 0 || locked || gameOver) return;
     var piece = pieces[selected];
     var o = originForCell(piece, boardCellFromEvent(e));
@@ -2043,7 +2129,7 @@
     kbOrigin = {r:0,c:0};
   }
   document.addEventListener("keydown", function(e){
-    ensureAudio();
+    ensureAudio(e);
     if(gameOver){
       if(e.key === "Enter" || e.key === " "){ e.preventDefault(); newGame(); }
       return;
@@ -2075,30 +2161,30 @@
 
   /* ---------- 按钮 ---------- */
   var soundBtn = document.getElementById("soundBtn");
-  soundBtn.addEventListener("click", function(){
+  soundBtn.addEventListener("click", function(e){
     muted = !muted;
     if(muted) stopAllSounds();
     document.getElementById("soundWaves").style.display = muted ? "none" : "";
     document.getElementById("soundMute").style.display = muted ? "" : "none";
     soundBtn.setAttribute("aria-label", muted ? "打开声音" : "关闭声音");
     // 打开声音要在点击手势内先解锁通道，再发提示音
-    if(!muted){ primeAudio(); ensureAudio(); sndSpawn(); }
+    if(!muted){ primeAudio(e); ensureAudio(e); sndSpawn(); }
   });
   var restartBtn = document.getElementById("restartBtn");
   var restartArmed = false, restartTimer = null;
-  restartBtn.addEventListener("click", function(){
-    primeAudio();
+  restartBtn.addEventListener("click", function(e){
+    primeAudio(e);
     if(score > 0 && !gameOver && !restartArmed){
       restartArmed = true;
       restartBtn.classList.add("confirm");
       restartBtn.textContent = "确定重开?";
       restartTimer = setTimeout(disarmRestart, 2600);
-      ensureAudio();
+      ensureAudio(e);
       return;
     }
     disarmRestart();
     newGame();
-    ensureAudio();
+    ensureAudio(e);
   });
   function disarmRestart(){
     restartArmed = false;
@@ -2106,8 +2192,8 @@
     restartBtn.classList.remove("confirm");
     restartBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
   }
-  document.getElementById("againBtn").addEventListener("click", function(){
-    primeAudio(); newGame(); ensureAudio();
+  document.getElementById("againBtn").addEventListener("click", function(e){
+    primeAudio(e); newGame(); ensureAudio(e);
   });
   document.addEventListener("contextmenu", function(e){
     if(e.target.closest(".slot") || e.target.closest(".board")) e.preventDefault();
