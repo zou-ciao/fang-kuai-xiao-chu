@@ -178,7 +178,12 @@
     height:138px;border-radius:18px;
     background:var(--slot);border:2px dashed var(--slot-edge);
     display:flex;align-items:center;justify-content:center;position:relative;
+    /* 整个框都是拖动区：手指按在框里任何位置（不只方块上）都能拖，
+       touch-action:none 防止浏览器把拖动当成滚动手势抢走 */
+    touch-action:none;
   }
+  .slot.has-piece{cursor:grab}
+  .slot.has-piece:active{cursor:grabbing}
   .slot.selected{border-color:var(--accent);border-style:solid;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
   .piece{
     display:grid;gap:2px;cursor:grab;touch-action:none;padding:10px;margin:-10px;
@@ -195,19 +200,19 @@
   .piece.shake{animation:shake .3s ease}
   @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-5px)}75%{transform:translateX(5px)}}
 
+  /* 拖动跟手：位移只走 transform（GPU 合成，不触发重排版/重绘），
+     不加 transition（过渡会让方块拖在手指后面），不用 drop-shadow 滤镜
+     （每帧重算投影是 iOS 上拖动卡顿的大头，方块自带的内阴影已经够立体）。
+     尺寸与棋盘格子完全一致，能放下时和预览格严丝合缝。 */
   .drag-ghost{
-    position:fixed;z-index:50;display:grid;pointer-events:none;
-    filter:drop-shadow(0 16px 18px rgba(10,25,50,.45));
-    transform:scale(1.03);transition:transform .13s ease-out, filter .13s ease-out;
+    position:fixed;left:0;top:0;z-index:50;display:grid;pointer-events:none;
+    will-change:transform;opacity:.97;
   }
-  .drag-ghost.snap{
-    transform:scale(1.09);
-    filter:drop-shadow(0 18px 22px rgba(10,25,50,.5)) brightness(1.12);
-  }
+  .drag-ghost.snap{opacity:1}
   .drag-ghost .blk{border-radius:12%;position:relative}
   .drag-ghost .blk.hole{background:transparent;box-shadow:none}
   .drag-ghost .blk.hole::after{display:none}
-  .drag-ghost.invalid{opacity:.75}
+  .drag-ghost.invalid{opacity:.7}
 
   .haptic-switch{position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:.01;pointer-events:none}
   .hint{font-size:12.5px;color:var(--muted);font-weight:600;text-align:center;margin:0;line-height:1.4}
@@ -796,6 +801,7 @@
       slot.innerHTML = "";
       slot.classList.toggle("selected", selected === i);
       var p = pieces[i];
+      slot.classList.toggle("has-piece", !!(p && !p.used));
       if(!p || p.used) continue;
       var maxDim = Math.max(p.shape.wd, p.shape.h);
       var avail = Math.max(76, Math.min(slot.clientWidth, slot.clientHeight) - 6);
@@ -1083,19 +1089,22 @@
     return { left:first.left, top:first.top, cell:first.width, pitch:second.left - first.left, gap:(second.left - first.left) - first.width };
   }
   function dragOrigin(d){
-    var m = boardMetrics();
+    // 棋盘尺寸在拿起时量一次缓存好，拖动中不再读布局，
+    // 免得每帧写完位置又读位置、逼浏览器同步重排版。
+    var m = d.m;
     var c = Math.round((d.ghostLeft - m.left) / m.pitch);
     var r = Math.round((d.ghostTop - m.top) / m.pitch);
     // 幽灵中心离棋盘太远就不吸附
     var cx = d.ghostLeft + d.ghostW/2, cy = d.ghostTop + d.ghostH/2;
-    var boardRect = boardEl.getBoundingClientRect();
     var margin = m.pitch * 0.9;
-    if(cx < boardRect.left - margin || cx > boardRect.right + margin ||
-       cy < boardRect.top - margin || cy > boardRect.bottom + margin) return null;
+    if(cx < d.boardRect.left - margin || cx > d.boardRect.right + margin ||
+       cy < d.boardRect.top - margin || cy > d.boardRect.bottom + margin) return null;
     return { r:r, c:c };
   }
   function onPieceDown(e, el){
     var index = +el.dataset.index;
+    if(drag || e.isPrimary === false) return; // 已经在拖时，另一根手指不抢
+    if(e.pointerType === "mouse" && e.button !== 0) return;
     if(locked || gameOver || pieces[index].used) return;
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
     // 按下这一刻 ensureAudio() 已把音效元素解锁，松手放下直接响。
@@ -1106,32 +1115,64 @@
     var ghost = pieceGridEl(piece, m.cell, m.gap);
     ghost.className = "drag-ghost";
     document.body.appendChild(ghost);
+    var ghostW = piece.shape.wd * m.cell + (piece.shape.wd-1)*m.gap;
+    var ghostH = piece.shape.h * m.cell + (piece.shape.h-1)*m.gap;
+    var srcRect = el.getBoundingClientRect();
+    // 跟手的关键：拿起瞬间方块就出现在托盘原位（中心对齐、大小从托盘尺寸
+    // 平滑长到棋盘尺寸），之后手指移动多少它就跟多少（1:1），同时在
+    // 170ms 内平滑升到手指上方不挡视线。以前一拿起就瞬间跳到手指上方
+    // 54px、横向强制居中，和抓的位置对不上，所以感觉不跟手。
     drag = {
       index:index, piece:piece, ghost:ghost, srcEl:el,
       pointerId:e.pointerId, pointerType:e.pointerType,
-      startX:e.clientX, startY:e.clientY, moved:false,
-      ghostW: piece.shape.wd * m.cell + (piece.shape.wd-1)*m.gap,
-      ghostH: piece.shape.h * m.cell + (piece.shape.h-1)*m.gap,
+      startX:e.clientX, startY:e.clientY, lastX:e.clientX, lastY:e.clientY, moved:false,
+      m:m, boardRect:boardEl.getBoundingClientRect(),
+      ghostW:ghostW, ghostH:ghostH,
+      grabDX: e.clientX - (srcRect.left + srcRect.width/2 - ghostW/2),
+      grabDY: e.clientY - (srcRect.top + srcRect.height/2 - ghostH/2),
+      finalDX: ghostW/2,
+      finalDY: e.pointerType === "touch" ? ghostH + 54 : ghostH/2,
+      srcScale: Math.min(1, Math.max(0.5, (srcRect.width - 20) / ghostW)),
+      curScale: 1, liftAt: performance.now(), raf: 0, lastOriginKey: undefined,
       ghostLeft:0, ghostTop:0, origin:null, valid:false, buzzedValid:false, downAt:Date.now(),
       wasSelected: selected === index
     };
+    drag.curScale = drag.srcScale;
     el.classList.add("dragging-src");
     selected = -1; kbOrigin = null;
     renderTraySelection();
-    moveDrag(e.clientX, e.clientY);
-    window.addEventListener("pointermove", onDragMove, { passive:false });
+    // 捕获指针：手指滑出方块/托盘范围也持续收到移动，松手也必达
+    try{ el.setPointerCapture(e.pointerId); }catch(err){}
+    renderDrag();
+    drag.raf = requestAnimationFrame(liftTick);
+    window.addEventListener("pointermove", onDragMove, { passive:true });
     window.addEventListener("pointerup", onDragUp);
-    window.addEventListener("pointercancel", onDragUp);
+    window.addEventListener("pointercancel", onDragCancel);
   }
-  function moveDrag(x, y){
-    var lift = drag.pointerType === "touch" ? 54 : 0;
-    drag.ghostLeft = x - drag.ghostW/2;
-    drag.ghostTop = drag.pointerType === "touch"
-      ? y - drag.ghostH - lift
-      : y - drag.ghostH/2;
-    drag.ghost.style.left = drag.ghostLeft + "px";
-    drag.ghost.style.top = drag.ghostTop + "px";
+  // 手指不动时也要把“升到手指上方”那段动画走完
+  function liftTick(){
+    if(!drag) return;
+    renderDrag();
+    if(performance.now() - drag.liftAt < 170) drag.raf = requestAnimationFrame(liftTick);
+  }
+  function renderDrag(){
+    if(!drag) return;
+    var t = Math.min(1, (performance.now() - drag.liftAt) / 170);
+    var k = 1 - Math.pow(1 - t, 3); // easeOutCubic：先快后慢地升起
+    var dx = drag.grabDX + (drag.finalDX - drag.grabDX) * k;
+    var dy = drag.grabDY + (drag.finalDY - drag.grabDY) * k;
+    drag.curScale = drag.srcScale + (1 - drag.srcScale) * k;
+    drag.ghostLeft = drag.lastX - dx;
+    drag.ghostTop = drag.lastY - dy;
+    // 只写 transform，浏览器直接合成，不重排版、不重绘
+    drag.ghost.style.transform =
+      "translate3d(" + drag.ghostLeft + "px," + drag.ghostTop + "px,0)" +
+      " scale(" + drag.curScale + ")";
+    // 预览只在吸附的格子变化时重算，同一格内移动零 DOM 操作
     var origin = drag.moved ? dragOrigin(drag) : null;
+    var key = origin ? origin.r + "," + origin.c : "";
+    if(key === drag.lastOriginKey) return;
+    drag.lastOriginKey = key;
     drag.origin = origin;
     drag.valid = origin ? showPreview(drag.piece, origin.r, origin.c) : (clearPreview(), false);
     if(drag.valid && !drag.buzzedValid){
@@ -1143,42 +1184,61 @@
   }
   function onDragMove(e){
     if(!drag || e.pointerId !== drag.pointerId) return;
-    if(!drag.moved && Math.abs(e.clientX - drag.startX) + Math.abs(e.clientY - drag.startY) > 7){
-      drag.moved = true;
-      ensureAudio();
+    // 一帧内合并的多个移动点只取最新那个，位置不落后
+    var ev = e;
+    if(e.getCoalescedEvents){
+      var list = e.getCoalescedEvents();
+      if(list.length) ev = list[list.length - 1];
     }
-    moveDrag(e.clientX, e.clientY);
+    drag.lastX = ev.clientX;
+    drag.lastY = ev.clientY;
+    if(!drag.moved){
+      var ddx = ev.clientX - drag.startX, ddy = ev.clientY - drag.startY;
+      if(ddx*ddx + ddy*ddy > 9){ // 移动超过 3px 就算拖动，预览立刻跟上
+        drag.moved = true;
+        drag.lastOriginKey = undefined;
+        ensureAudio();
+      }
+    }
+    renderDrag();
   }
   function onDragUp(e){
-    if(!drag || e.pointerId !== drag.pointerId) return;
+    if(drag && e.pointerId === drag.pointerId) finishDrag(false);
+  }
+  function onDragCancel(e){
+    // 系统打断手势（来电、切后台等）：方块飞回托盘，不误放
+    if(drag && e.pointerId === drag.pointerId) finishDrag(true);
+  }
+  function finishDrag(cancelled){
     ensureAudio();
     window.removeEventListener("pointermove", onDragMove);
     window.removeEventListener("pointerup", onDragUp);
-    window.removeEventListener("pointercancel", onDragUp);
+    window.removeEventListener("pointercancel", onDragCancel);
+    if(drag.raf) cancelAnimationFrame(drag.raf);
     var d = drag; drag = null;
     clearPreview();
     if(!d.moved){
       d.ghost.remove();
       // 轻点：选中/取消选中，之后点棋盘放置
-      selected = d.wasSelected ? -1 : d.index;
+      if(!cancelled) selected = d.wasSelected ? -1 : d.index;
       kbOrigin = null;
       renderTray(false);
-    } else if(d.valid && d.origin){
+    } else if(!cancelled && d.valid && d.origin){
       d.ghost.remove();
       placePiece(d.index, d.origin.r, d.origin.c);
     } else {
-      // 放不下不惩罚：方块轻轻飞回托盘
-      sndBad();
+      // 放不下不惩罚：方块轻轻飞回托盘（落点对准托盘里的原尺寸原位置）
+      if(!cancelled) sndBad();
       var target = d.srcEl.getBoundingClientRect();
-      var dx = target.left - d.ghostLeft, dy = target.top - d.ghostTop;
-      var sx = target.width / d.ghostW, sy = target.height / d.ghostH;
+      var contentW = target.width - 20, contentH = target.height - 20;
+      var tx = (target.left + 10) - (d.ghostW - contentW)/2;
+      var ty = (target.top + 10) - (d.ghostH - contentH)/2;
       d.ghost.classList.remove("snap","invalid");
-      d.ghost.style.transformOrigin = "0 0";
       locked = true;
       var anim = d.ghost.animate([
-        { transform:"translate(0,0) scale(1.03)", opacity:1 },
-        { transform:"translate(" + dx + "px," + dy + "px) scale(" + sx + "," + sy + ")", opacity:.9 }
-      ], { duration:280, easing:"cubic-bezier(.3,.9,.4,1)" });
+        { transform:"translate3d(" + d.ghostLeft + "px," + d.ghostTop + "px,0) scale(" + d.curScale + ")", opacity:1 },
+        { transform:"translate3d(" + tx + "px," + ty + "px,0) scale(" + (contentW/d.ghostW) + "," + (contentH/d.ghostH) + ")", opacity:.95 }
+      ], { duration:240, easing:"cubic-bezier(.3,.9,.4,1)" });
       anim.onfinish = function(){
         d.ghost.remove();
         locked = false;
@@ -1190,8 +1250,13 @@
     for(var i=0;i<3;i++) trayEl.children[i].classList.toggle("selected", selected === i);
   }
   trayEl.addEventListener("pointerdown", function(e){
-    var pieceEl = e.target.closest(".piece");
-    if(pieceEl){ onPieceDown(e, pieceEl); }
+    // 只要手指在下面三个框里就能拖：按在框的空白处也拿起这个框里的方块，
+    // 不必正好压在方块上。方块先从托盘原位升起，再平滑跟到手指上方，
+    // 所以按得偏也不会跳。空框（方块已用掉）按了没反应。
+    var slotEl = e.target.closest(".slot");
+    if(!slotEl) return;
+    var pieceEl = slotEl.querySelector(".piece");
+    if(pieceEl) onPieceDown(e, pieceEl);
   });
   var resizeTimer = null;
   window.addEventListener("resize", function(){
@@ -1304,7 +1369,7 @@
     ensureAudio(); newGame();
   });
   document.addEventListener("contextmenu", function(e){
-    if(e.target.closest(".piece") || e.target.closest(".board")) e.preventDefault();
+    if(e.target.closest(".slot") || e.target.closest(".board")) e.preventDefault();
   });
 
   /* ---------- 开局 ---------- */
