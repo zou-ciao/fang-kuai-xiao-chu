@@ -480,14 +480,20 @@
   // 放完就结束，不长期占用音频会话：切到抖音或任何软件，音量都是原来的，
   // 不会被放大。
   //
-  // 第一个方块没声/延迟的修法：以前共用一个播放器池，每次出声都要换 src
-  // 重新加载，第一下按下时“解锁用的无声播放”和拿起声还抢同一个播放器，
-  // 第一声就被吞掉、后面的也要等加载。现在每个音效有自己专属的播放器，
-  // 页面一打开就把声音合成好、预载好，出声只是把进度拨回 0 直接播，
-  // 不换源、不等待，第一下拿起就响。
-  // 解锁改成在手指手势里静音试播一小批播放器（听不见），之后松手放下、
-  // 消除、刷新方块这些非手势时刻的声音也能正常响；切后台停掉所有声音，
-  // 回来后下一次按下自动重新解锁。
+  // 每个音效有自己专属的播放器，页面一打开就合成好、预载好、停在 0 秒处，
+  // 出声只是直接播，不换源。
+  //
+  // 延迟的修法（真机反馈声音还是慢半拍）：
+  // 1) 以前每次出声前都把进度拨回 0，iPhone 上“定位到 0”本身要等一会儿
+  //    才开始播。现在播放器放完立刻自己归零备好，出声时不再定位，
+  //    只有同一个声音还没放完就又要响时才拨回去。
+  // 2) 以前按下/松手时先静音试播解锁一堆播放器，真声排在后面。
+  //    现在所有路径都是真声先响，解锁一小批（3 个）排在真声后面做，
+  //    消除声也提前到画棋盘之前和落子声一起发，不等重绘。
+  // 3) 短音一停，iPhone 就让音频通道休眠，下一声要重新唤醒，这也是延迟。
+  //    玩的时候用一段听不见的极低音量循环音把通道保持唤醒（见 warmEl），
+  //    25 秒没动静、切后台、切别的软件、关声音时立刻停掉，
+  //    不长期占用会话，别的软件音量不受影响、不会被放大。
   var muted = false;
   var audioReady = false; // 第一次手指按下之前不尝试出声，免得被系统拦下还报错
   var soundEls = {}, soundUnlocked = {};
@@ -509,9 +515,9 @@
         var wave = type === "triangle"
           ? (phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase)
           : Math.sin(2 * Math.PI * freq * t);
-        // 8ms 起音，之后指数衰减，尾巴 12ms 淡出防咔哒声
-        var env = t < 0.008 ? t / 0.008
-          : Math.exp(-4.2 * (t - 0.008) / Math.max(dur - 0.008, 0.01));
+        // 3ms 起音（再慢耳朵就觉得声音迟到），之后指数衰减，尾巴 12ms 淡出
+        var env = t < 0.003 ? t / 0.003
+          : Math.exp(-4.2 * (t - 0.003) / Math.max(dur - 0.003, 0.01));
         var remain = dur - t;
         if(remain < 0.012) env *= remain / 0.012;
         buf[start + j] += wave * vol * env;
@@ -543,7 +549,7 @@
   // 媒体通道音量和抖音一致，音量给足、加泛音变亮，小喇叭也听得清。
   var PLACE_FREQS = [262, 294, 330, 392, 440, 523];
   var SOUND_NOTES = {
-    pickup: [[523, 0, 0.1, "triangle", 0.34], [1046, 0, 0.06, "sine", 0.14]],
+    pickup: [[523, 0, 0.1, "triangle", 0.34], [1046, 0, 0.06, "sine", 0.14], [2093, 0, 0.03, "sine", 0.1]],
     bad: [[196, 0, 0.16, "triangle", 0.3]],
     spawn: [[660, 0, 0.12, "triangle", 0.34], [880, 0.07, 0.15, "triangle", 0.34]],
     almost: [[1175, 0, 0.24, "sine", 0.22], [1568, 0.06, 0.3, "sine", 0.18]],
@@ -553,7 +559,8 @@
   PLACE_FREQS.forEach(function(f, idx){
     SOUND_NOTES["place" + idx] =
       [[f, 0, 0.36, "triangle", 0.52], [f * 2, 0, 0.2, "sine", 0.2],
-       [f * 3, 0, 0.1, "sine", 0.07], [180, 0, 0.08, "triangle", 0.16]];
+       [f * 3, 0, 0.1, "sine", 0.07], [f * 4, 0, 0.035, "sine", 0.12],
+       [180, 0, 0.08, "triangle", 0.16]];
   });
   [523, 587, 659, 740].forEach(function(base, idx){
     var count = 4 + idx, notes = [];
@@ -564,12 +571,12 @@
     notes.push([base / 2, 0, 0.38, "triangle", 0.34]); // 低音托底
     SOUND_NOTES["clear" + idx] = notes;
   });
-  // 解锁顺序：拿起 → 放下六个音 → 消除四个 → 其余，
-  // 第一个方块拿起和放下的声音在第一次按下时就备好
-  var SOUND_ORDER = ["pickup",
-    "place0", "place1", "place2", "place3", "place4", "place5",
-    "clear0", "clear1", "clear2", "clear3",
-    "spawn", "almost", "bad", "over"];
+  // 解锁顺序交错排：头几批就把拿起、落子、消除、刷新都备好，
+  // 不用等解锁完六个落子音才轮到消除声
+  var SOUND_ORDER = ["pickup", "place0", "clear0", "spawn",
+    "place1", "clear1", "bad", "almost",
+    "place2", "clear2", "place3", "clear3",
+    "place4", "place5", "over"];
   // 页面一打开就合成并预载好每个播放器，第一下出声零等待
   SOUND_ORDER.forEach(function(key){
     var el = new Audio();
@@ -577,7 +584,12 @@
     el.volume = 1;
     el.setAttribute("playsinline", "");
     el.src = renderWavUrl(SOUND_NOTES[key]);
-    el.addEventListener("ended", function(){ el._realPlaying = false; });
+    try{ el.load(); }catch(e){}
+    el.addEventListener("ended", function(){
+      el._realPlaying = false;
+      // 放完立刻归零备好：下次出声直接播，不用先定位到 0 等它就绪
+      try{ el.currentTime = 0; }catch(e){}
+    });
     soundEls[key] = el;
     soundUnlocked[key] = false;
   });
@@ -587,7 +599,7 @@
   // 几次按下/松手之内就全部解锁完。
   function unlockSound(key){
     var el = soundEls[key];
-    if(!el || soundUnlocked[key] || el._unlocking) return;
+    if(!el || soundUnlocked[key] || el._unlocking || el._realPlaying) return;
     el._unlocking = true;
     el.muted = true;
     var done = function(ok){
@@ -605,13 +617,66 @@
       else done(true);
     }catch(e){ done(false); }
   }
+  // 保活循环：40Hz、音量只有满格的千分之一点五，手机喇叭放不出来、听不见，
+  // 但它一直在播，iPhone 就不会让音频通道休眠，下一声不用重新唤醒。
+  // 只在玩的时候开：25 秒没动静自动停，切后台/切软件/关声音立刻停。
+  function makeWarmLoopUrl(){
+    var sr = 22050, len = sr * 2, bytes = 44 + len * 2;
+    var ab = new ArrayBuffer(bytes), v = new DataView(ab);
+    function wstr(off, str){
+      for(var k = 0; k < str.length; k++) v.setUint8(off + k, str.charCodeAt(k));
+    }
+    wstr(0, "RIFF"); v.setUint32(4, bytes - 8, true);
+    wstr(8, "WAVE"); wstr(12, "fmt ");
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true);
+    wstr(36, "data"); v.setUint32(40, len * 2, true);
+    for(var i = 0; i < len; i++){
+      var s = Math.sin(2 * Math.PI * 40 * i / sr) * 0.0015;
+      v.setInt16(44 + i * 2, Math.round(s * 32767), true);
+    }
+    return URL.createObjectURL(new Blob([ab], { type: "audio/wav" }));
+  }
+  var warmEl = new Audio();
+  warmEl.preload = "auto";
+  warmEl.loop = true;
+  warmEl.volume = 1; // 声音本身极小；静音/音量 0 可能不算在播，通道照样休眠
+  warmEl.setAttribute("playsinline", "");
+  warmEl.src = makeWarmLoopUrl();
+  try{ warmEl.load(); }catch(e){}
+  var warmTimer = null;
+  function stopWarmLoop(){
+    clearTimeout(warmTimer); warmTimer = null;
+    try{ warmEl.pause(); }catch(e){}
+  }
+  function startWarmLoop(){
+    if(muted || !audioReady || document.hidden) return;
+    clearTimeout(warmTimer);
+    warmTimer = setTimeout(stopWarmLoop, 25000); // 25 秒没动静就交还通道
+    if(warmEl.paused){
+      try{
+        var p = warmEl.play();
+        if(p && p.catch) p.catch(function(){}); // 被拦下就等下一次手势再试
+      }catch(e){}
+    }
+  }
+  // 出声前只做这一步（置个标记），真声先响；
+  // 解锁和保活这些慢活都排在真声后面，由 ensureAudio 做。
+  function primeAudio(){ audioReady = true; }
+  var lastUnlockBatchAt = 0;
   function ensureAudio(){
     if(muted) return;
     audioReady = true;
+    startWarmLoop();
+    var now = Date.now();
+    if(now - lastUnlockBatchAt < 80) return; // 同一下手势的多个事件只解锁一批
+    lastUnlockBatchAt = now;
     var batch = 0;
-    for(var i = 0; i < SOUND_ORDER.length && batch < 6; i++){
+    for(var i = 0; i < SOUND_ORDER.length && batch < 3; i++){
       var key = SOUND_ORDER[i];
-      if(!soundUnlocked[key] && !soundEls[key]._unlocking){
+      if(!soundUnlocked[key] && !soundEls[key]._unlocking && !soundEls[key]._realPlaying){
         unlockSound(key);
         batch++;
       }
@@ -619,10 +684,16 @@
   }
   // 按下、松手、点击都尝试解锁：iOS 有时只认松手/点击那一下，
   // 拖放时松手不会产生 click，所以 pointerup/touchend 也要挂。
+  // 用冒泡阶段：托盘/棋盘自己的处理先跑、真声先响，解锁排在后面；
+  // 拖动中的松手跳过，finishDrag 会在落子声之后自己调用 ensureAudio。
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
-    document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
+    document.addEventListener(ev, function(){
+      if((ev === "pointerup" || ev === "touchend") && typeof drag !== "undefined" && drag) return;
+      ensureAudio();
+    }, { passive: true });
   });
   function stopAllSounds(){
+    stopWarmLoop();
     SOUND_ORDER.forEach(function(key){
       var el = soundEls[key];
       el._realPlaying = false;
@@ -634,9 +705,14 @@
   // 免得 iOS 在后台把播放器又锁回去、回来第一声没了。
   document.addEventListener("visibilitychange", function(){
     if(document.hidden) stopAllSounds();
-    else SOUND_ORDER.forEach(function(key){ soundUnlocked[key] = false; });
+    else{
+      SOUND_ORDER.forEach(function(key){ soundUnlocked[key] = false; });
+      startWarmLoop(); // 回到前台先把通道唤醒，第一下拿起就不用等
+    }
   });
   window.addEventListener("pagehide", stopAllSounds);
+  window.addEventListener("blur", stopWarmLoop);
+  window.addEventListener("focus", startWarmLoop);
 
   function playSound(key){
     if(muted || !audioReady) return;
@@ -644,14 +720,20 @@
     if(!el) return;
     try{
       el._realPlaying = true;
+      soundUnlocked[key] = true; // 真声能在手势里响，这个播放器就算解锁了
       el.muted = false;
       el.volume = 1;
-      try{ el.currentTime = 0; }catch(e){}
+      // 播放器平时就停在 0 秒处备好，直接播；只有它还没放完又要响
+      // （快速连放同一声）才拨回 0——每次都定位正是 iPhone 上延迟的来源
+      if(!el.paused && !el.ended && el.currentTime > 0.02){
+        try{ el.currentTime = 0; }catch(e){}
+      }
       var p = el.play();
       if(p && p.catch) p.catch(function(){
         el._realPlaying = false;
         soundUnlocked[key] = false; // 下一次按下重新解锁
       });
+      startWarmLoop(); // 真声之后再保活，不挡这一声
     }catch(e){ el._realPlaying = false; }
   }
   // 拿起方块的轻响：既是手感反馈，也让通道在按下那一刻就真正发声
@@ -1102,13 +1184,6 @@
     placed.forEach(function(rc){ grid[rc[0]][rc[1]] = piece.color; });
     piece.used = true;
     score += piece.shape.cells.length;
-    sndPlace();
-    renderBoard(placed);
-    var centerR = 0, centerC = 0;
-    placed.forEach(function(rc){ centerR += rc[0]; centerC += rc[1]; });
-    rippleAt(centerR/placed.length, centerC/placed.length, COLORS[piece.color][0], false);
-    renderTray(false);
-
     var fullRows = [], fullCols = [], rr, cc;
     for(rr=0;rr<N;rr++){
       var fr = true;
@@ -1121,6 +1196,18 @@
       if(fc) fullCols.push(cc);
     }
     var lineCount = fullRows.length + fullCols.length;
+    // 声音先于画面：落子声和消除声在重绘棋盘/托盘之前一起发出去，
+    // 不然画完 64 格再出声，耳朵就觉得慢半拍
+    sndPlace();
+    if(lineCount > 0){
+      sndClear(lineCount, combo + 1); // combo 下面才 +1，这里先按 +1 后的算
+      placeNoteIdx += 2; // 消除后音阶往上跳，更有成就感
+    }
+    renderBoard(placed);
+    var centerR = 0, centerC = 0;
+    placed.forEach(function(rc){ centerR += rc[0]; centerC += rc[1]; });
+    rippleAt(centerR/placed.length, centerC/placed.length, COLORS[piece.color][0], false);
+    renderTray(false);
 
     function finish(){
       locked = false;
@@ -1169,8 +1256,7 @@
       + (combo - 1) * 30
       + (fullClear ? 100 : 0);
     score += gained;
-    sndClear(lineCount, combo);
-    placeNoteIdx += 2; // 消除后音阶往上跳，更有成就感
+    // 消除声已在落子时和落子声一起发了，这里只震动
     buzz(lineCount >= 2 || fullClear ? [35,45,75] : [30,40,55]); // 放下 + 消除震动
 
     var singleWords = ["爽!","漂亮!","解压!","舒服!","治愈!","好解压!","消除!"];
@@ -1258,9 +1344,10 @@
     if(e.pointerType === "mouse" && e.button !== 0) return;
     if(locked || gameOver || pieces[index].used) return;
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
-    // 按下这一刻解锁音频通道并立刻出声，松手放下直接响。
-    ensureAudio();
+    // 按下这一刻拿起声立刻响，解锁/保活排在真声后面做，松手放下直接响。
+    primeAudio();
     sndPickup();
+    ensureAudio();
     buzz(12); // 拿起震动
     var piece = pieces[index];
     var m = boardMetrics();
@@ -1368,7 +1455,6 @@
     if(drag && e.pointerId === drag.pointerId) finishDrag(true);
   }
   function finishDrag(cancelled){
-    ensureAudio();
     window.removeEventListener("pointermove", onDragMove);
     window.removeEventListener("pointerup", onDragUp);
     window.removeEventListener("pointercancel", onDragCancel);
@@ -1381,12 +1467,15 @@
       if(!cancelled) selected = d.wasSelected ? -1 : d.index;
       kbOrigin = null;
       renderTray(false);
+      ensureAudio();
     } else if(!cancelled && d.valid && d.origin){
       d.ghost.remove();
-      placePiece(d.index, d.origin.r, d.origin.c);
+      placePiece(d.index, d.origin.r, d.origin.c); // 落子声先响
+      ensureAudio(); // 解锁/保活排在真声后面
     } else {
       // 放不下不惩罚：方块轻轻飞回托盘（落点对准托盘里的原尺寸原位置）
       if(!cancelled) sndBad();
+      ensureAudio();
       var target = d.srcEl.getBoundingClientRect();
       var contentW = target.width - 20, contentH = target.height - 20;
       var tx = (target.left + 10) - (d.ghostW - contentW)/2;
@@ -1446,14 +1535,15 @@
     if(!drag && selected >= 0) clearPreview();
   });
   boardEl.addEventListener("pointerdown", function(e){
-    ensureAudio();
-    if(selected < 0 || locked || gameOver) return;
+    primeAudio();
+    if(selected < 0 || locked || gameOver){ ensureAudio(); return; }
     var piece = pieces[selected];
     var o = originForCell(piece, boardCellFromEvent(e));
     if(!placePiece(selected, o.r, o.c)){
       sndBad();
       buzz(30);
     }
+    ensureAudio();
   });
 
   /* ---------- 键盘 ---------- */
@@ -1501,21 +1591,23 @@
     document.getElementById("soundMute").style.display = muted ? "" : "none";
     soundBtn.setAttribute("aria-label", muted ? "打开声音" : "关闭声音");
     // 打开声音要在点击手势内先解锁播放器，再发提示音
-    if(!muted){ ensureAudio(); sndSpawn(); }
+    if(!muted){ primeAudio(); sndSpawn(); ensureAudio(); }
   });
   var restartBtn = document.getElementById("restartBtn");
   var restartArmed = false, restartTimer = null;
   restartBtn.addEventListener("click", function(){
-    ensureAudio();
+    primeAudio();
     if(score > 0 && !gameOver && !restartArmed){
       restartArmed = true;
       restartBtn.classList.add("confirm");
       restartBtn.textContent = "确定重开?";
       restartTimer = setTimeout(disarmRestart, 2600);
+      ensureAudio();
       return;
     }
     disarmRestart();
     newGame();
+    ensureAudio();
   });
   function disarmRestart(){
     restartArmed = false;
@@ -1524,7 +1616,7 @@
     restartBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
   }
   document.getElementById("againBtn").addEventListener("click", function(){
-    ensureAudio(); newGame();
+    primeAudio(); newGame(); ensureAudio();
   });
   document.addEventListener("contextmenu", function(e){
     if(e.target.closest(".slot") || e.target.closest(".board")) e.preventDefault();
