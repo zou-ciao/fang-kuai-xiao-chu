@@ -585,6 +585,32 @@
     }
     sh.maxRowCount = Math.max.apply(null, sh.rowCounts);
     sh.maxColCount = Math.max.apply(null, sh.colCounts);
+    sh.rowCellCols = sh.s.map(function(row){
+      var cols = [];
+      for(var c2=0;c2<row.length;c2++) if(row[c2]==="X") cols.push(c2);
+      return cols;
+    });
+    sh.colCellRows = [];
+    for(var c3=0;c3<sh.wd;c3++){
+      var rows2 = [];
+      for(var r3=0;r3<sh.h;r3++) if(sh.s[r3][c3]==="X") rows2.push(r3);
+      sh.colCellRows.push(rows2);
+    }
+    // 每个放法的行位掩码，构造全屏消除组时快速试放
+    sh.placements = [];
+    sh.placementMap = {};
+    for(var pr=0; pr<=8-sh.h; pr++) for(var pc=0; pc<=8-sh.wd; pc++){
+      var prowMasks = [];
+      for(var pi=0; pi<sh.h; pi++){
+        if(!sh.rowCounts[pi]) continue;
+        var pmask = 0;
+        sh.rowCellCols[pi].forEach(function(col){ pmask |= 1 << (pc + col); });
+        prowMasks.push([pr + pi, pmask]);
+      }
+      var placement = { shape: sh, r: pr, c: pc, rows: prowMasks };
+      sh.placements.push(placement);
+      sh.placementMap[(pr << 3) | pc] = placement;
+    }
   });
   var TOTAL_W = SHAPES.reduce(function(a,s){return a+s.w;},0);
 
@@ -599,6 +625,7 @@
   var overlay = document.getElementById("overlay");
 
   var grid, pieces, score, shownScore, best = 0, combo, maxCombo, linesTotal, comboGrace;
+  var fullClears = 0; // 本局整盘消干净的次数（只记录，不显示进度）
   var locked = false, gameOver = false, selected = -1, kbOrigin = null;
   var started = false; // 点了“开始游戏”才进游戏，那一下点击同时解锁声音
   var cellEls = [];
@@ -655,6 +682,10 @@
     bad: [[196, 0, 0.16, "triangle", 0.3]],
     spawn: [[660, 0, 0.12, "triangle", 0.34], [880, 0.07, 0.15, "triangle", 0.34]],
     almost: [[1175, 0, 0.24, "sine", 0.22], [1568, 0, 0.3, "sine", 0.18]],
+    fullclear: [[98, 0, 0.5, "sine", 0.42], [523, 0, 0.4, "triangle", 0.5],
+      [659, 0.06, 0.4, "triangle", 0.5], [784, 0.12, 0.42, "triangle", 0.5],
+      [1047, 0.18, 0.45, "triangle", 0.52], [1319, 0.24, 0.48, "sine", 0.4],
+      [1568, 0.3, 0.55, "sine", 0.36], [2093, 0.38, 0.6, "sine", 0.28]],
     over: [[392, 0, 0.38, "triangle", 0.52], [330, 0.17, 0.38, "triangle", 0.52],
            [262, 0.34, 0.38, "triangle", 0.52], [196, 0.51, 0.55, "triangle", 0.52]]
   };
@@ -676,7 +707,7 @@
     notes.push([98, 0, 0.16, "sine", 0.3]); // 一记低音重击，消除更有分量
     SOUND_NOTES["clear" + idx] = notes;
   });
-  var SOUND_ORDER = ["place0", "clear0", "spawn", "almost",
+  var SOUND_ORDER = ["place0", "clear0", "spawn", "almost", "fullclear",
     "place1", "clear1", "bad", "place2",
     "clear2", "place3", "clear3", "place4", "place5", "over"];
 
@@ -1189,6 +1220,7 @@
     var idx = Math.min(3, Math.max(0, (lines - 1) + (cmb >= 2 ? 1 : 0)));
     playSound("clear" + idx);
   }
+  function sndFullClear(){ playSound("fullclear"); }
   function sndBad(){ playSound("bad"); }
   function sndOver(){ playSound("over"); }
   function sndSpawn(){ playSound("spawn"); }
@@ -1220,6 +1252,11 @@
       trayExact: lastRefill.exact,
       trayClear: lastRefill.clear,
       trayPlayable: lastRefill.playable,
+      trayFull: lastRefill.full || 0,
+      trayEmptying: !!lastRefill.emptying,
+      fullClears: fullClears,
+      gridState: grid ? grid.map(function(row){ return row.map(function(v){ return v === null ? 0 : 1; }); }) : [],
+      piecesInfo: pieces ? pieces.map(function(p){ return { cells:p.shape.cells.length, used:p.used, shape:p.shape.s }; }) : [],
       muted: muted,
       started: started,
       audioReady: audioReady
@@ -1280,15 +1317,15 @@
   // 放下整块一起消掉，就是“刚好对上然后消除”；canClear = 放下能消除；
   // setup = 放下后最满的一行/列能堆到几格（开局没法消除时靠它铺路）。
   var shapeInfoCache = {};
-  var lastRefill = { exact: 0, clear: 0, playable: false };
+  var lastRefill = { exact: 0, clear: 0, playable: false, full: 0, emptying: false };
   function pieceClearInfo(shape){
     var cached = shapeInfoCache[shape.idx];
     if(cached) return cached;
-    var rowFill = [], colFill = [], r, c;
+    var rowFill = [], colFill = [], filledCells = [], r, c;
     for(r=0;r<N;r++){ rowFill.push(0); colFill.push(0); }
     for(r=0;r<N;r++) for(c=0;c<N;c++)
-      if(grid[r][c] !== null){ rowFill[r]++; colFill[c]++; }
-    var info = { fits:false, canClear:false, exact:false, bestLines:0, setup:0 };
+      if(grid[r][c] !== null){ rowFill[r]++; colFill[c]++; filledCells.push([r,c]); }
+    var info = { fits:false, canClear:false, exact:false, fullClear:false, bestLines:0, setup:0 };
     var maxRowFill = Math.max.apply(null, rowFill);
     var maxColFill = Math.max.apply(null, colFill);
     var clearPossible = maxRowFill + shape.maxRowCount >= N ||
@@ -1317,10 +1354,16 @@
           var allIn = shape.cells.every(function(cell){
             return lines.rows.indexOf(r+cell[0]) >= 0 || lines.cols.indexOf(c+cell[1]) >= 0;
           });
-          if(allIn) info.exact = true;
+          if(allIn){
+            info.exact = true;
+            // 棋盘上剩下的格子也全在被消除的行列里：这一放整盘清空，全屏消除
+            info.fullClear = filledCells.every(function(cell){
+              return lines.rows.indexOf(cell[0]) >= 0 || lines.cols.indexOf(cell[1]) >= 0;
+            });
+          }
         }
       }
-      if(info.exact && info.setup >= 7) break outer; // 已经是最好的了
+      if(info.fullClear || (info.exact && info.setup >= 7)) break outer; // 已经是最好的了
     }
     if(info.setup > 7) info.setup = 7;
     shapeInfoCache[shape.idx] = info;
@@ -1338,6 +1381,7 @@
       else if(cells === 5) w *= Math.max(0.35, 1 - fill * 0.75);
       var info = pieceClearInfo(sh);
       if(!info.fits) w *= 0.05;
+      else if(info.fullClear) w *= 30; // 一放整盘清空的形状最优先刷出来
       else if(info.exact) w *= 9;
       else if(info.canClear) w *= fill > 0.12 ? 4.5 : 2.5;
       else if(fill < 0.2 && info.setup >= 5) w *= 1.6; // 开局给能把行列堆近满的形状铺路
@@ -1367,7 +1411,7 @@
       if(fc) cols.push(cc); }
     rows.forEach(function(row){ for(var k=0;k<N;k++) next[row][k] = null; });
     cols.forEach(function(col){ for(var k=0;k<N;k++) next[k][col] = null; });
-    return { grid: next, cleared: rows.length + cols.length };
+    return { grid: next, cleared: rows.length + cols.length, rows: rows, cols: cols };
   }
   // 这一组三个方块是否存在一种放法能全部放下（顺序任意、含消除）
   function trayPlayable(list){
@@ -1391,6 +1435,192 @@
     }
     return search(grid, [0,1,2]);
   }
+  /* ---------- 能整盘消干净的一组 ---------- */
+  // 构造一组三个普通方块，存在一种放法顺序能把整个棋盘消干净。
+  // 搜索分三步：前两块从“能消除、或能把行列堆近满”的放法里带
+  // 随机地挑（形状也由搜索选，所以看起来和普通刷新没区别，一组
+  // 里最多两个同形状，和普通刷新偶尔重样一样），最后一块必须
+  // 一放就把剩下的格子全部消掉——它必然补满至少一行或一列，按
+  // 缺口的形状反推放法，不用逐格试。棋盘用行位掩码表示，试放
+  // 只是整数运算；搜索带时间上限，超时就放弃走普通刷新，绝不
+  // 卡住刷新。搜不到返回 null。
+  var POP8 = [];
+  for(var popI=0; popI<256; popI++){
+    var popN = 0, popV = popI;
+    while(popV){ popN += popV & 1; popV >>= 1; }
+    POP8.push(popN);
+  }
+  function filledCountOf(g){
+    var n = 0;
+    for(var r=0;r<N;r++) for(var c=0;c<N;c++) if(g[r][c] !== null) n++;
+    return n;
+  }
+  function applyEmptyingMove(rows, placement){
+    var next = rows.slice(), i;
+    for(i=0;i<placement.rows.length;i++)
+      next[placement.rows[i][0]] |= placement.rows[i][1];
+    var fullCols = next[0];
+    for(i=1;i<N;i++) fullCols &= next[i]; // 每一行都有的列就是满列
+    var cleared = POP8[fullCols], nextF = 0;
+    for(i=0;i<N;i++){
+      if(next[i] === 255){ cleared++; next[i] = 0; }
+      else if(fullCols) next[i] &= ~fullCols;
+      nextF += POP8[next[i]];
+    }
+    return { rows: next, cleared: cleared, nextF: nextF };
+  }
+  function candidateEmptyingMoves(rows, used, branch){
+    var rowFill = [], colFill = [0,0,0,0,0,0,0,0], F = 0, r, c, i;
+    for(r=0;r<N;r++){
+      rowFill.push(POP8[rows[r]]);
+      F += rowFill[r];
+      for(c=0;c<N;c++) if(rows[r] & (1 << c)) colFill[c]++;
+    }
+    var moves = [];
+    SHAPES.forEach(function(shape){
+      if(used[shape.idx] >= 2) return;
+      var top = []; // 这个形状最好的 4 个放法，插入维护不全排序
+      shape.placements.forEach(function(p){
+        for(i=0;i<p.rows.length;i++)
+          if(rows[p.rows[i][0]] & p.rows[i][1]) return; // 压到已有方块
+        var clearRows = [], clearCols = [], setupSq = 0, setupMax = 0, f;
+        for(i=0;i<shape.h;i++){
+          f = rowFill[p.r+i] + shape.rowCounts[i];
+          if(f === N) clearRows.push(p.r+i);
+          else { setupSq += f*f; if(f > setupMax) setupMax = f; }
+        }
+        for(i=0;i<shape.wd;i++){
+          f = colFill[p.c+i] + shape.colCounts[i];
+          if(f === N) clearCols.push(p.c+i);
+          else { setupSq += f*f; if(f > setupMax) setupMax = f; }
+        }
+        var L = clearRows.length + clearCols.length;
+        if(L === 0 && setupMax < 3 && F > 6) return;
+        var isolated = 0, exact = L > 0, cell;
+        for(i=0;i<shape.cells.length;i++){
+          cell = shape.cells[i];
+          if(rowFill[p.r+cell[0]] === 0 && colFill[p.c+cell[1]] === 0) isolated++;
+          if(exact && clearRows.indexOf(p.r+cell[0]) < 0 && clearCols.indexOf(p.c+cell[1]) < 0)
+            exact = false;
+        }
+        if(L === 0 && F > 0 && isolated >= shape.cells.length) return; // 全放孤岛上只留残局
+        var nextF = F + shape.cells.length - (8*L - clearRows.length*clearCols.length);
+        var score = L*90 + (exact ? 70 : 0) + (nextF === 0 ? 35 : 0)
+          - nextF*1.1 + setupSq*1.4 - isolated*7
+          + shape.w*0.25 - (shape.cells.length >= 6 ? 8 : 0);
+        if(top.length < 4 || score > top[top.length-1].score){
+          var mv = { shape: shape, r: p.r, c: p.c, placement: p, score: score, nextF: nextF };
+          var pos = top.length;
+          while(pos > 0 && top[pos-1].score < score) pos--;
+          top.splice(pos, 0, mv);
+          if(top.length > 4) top.length = 4;
+        }
+      });
+      for(i=0;i<top.length;i++) moves.push(top[i]);
+    });
+    moves.sort(function(a,b){ return b.score - a.score; });
+    var pool = moves.slice(0, 48);
+    pool.forEach(function(m){ m.pick = m.score + Math.random()*48; });
+    pool.sort(function(a,b){ return b.pick - a.pick; });
+    return pool.slice(0, branch);
+  }
+  function finalEmptyingMoves(rows, used){
+    var F = 0, r, c, i;
+    for(r=0;r<N;r++) F += POP8[rows[r]];
+    if(F === 0) return [];
+    var moves = [], seen = {};
+    function consider(shape, or, oc){
+      var key = shape.idx + "," + or + "," + oc;
+      if(seen[key] || used[shape.idx] >= 2) return;
+      seen[key] = 1;
+      var placement = shape.placementMap[(or << 3) | oc];
+      if(!placement) return;
+      for(i=0;i<placement.rows.length;i++)
+        if(rows[placement.rows[i][0]] & placement.rows[i][1]) return;
+      var sim = applyEmptyingMove(rows, placement);
+      if(sim.cleared > 0 && sim.nextF === 0)
+        moves.push({ shape: shape, r: or, c: oc, placement: placement });
+    }
+    for(r=0;r<N;r++){
+      if(rows[r] === 0) continue;
+      var gaps = [];
+      for(c=0;c<N;c++) if(!(rows[r] & (1 << c))) gaps.push(c);
+      SHAPES.forEach(function(shape){
+        for(var i2=0;i2<shape.h;i2++){
+          if(shape.rowCounts[i2] !== gaps.length) continue;
+          var pat = shape.rowCellCols[i2], oc = gaps[0] - pat[0], ok = true;
+          for(var k=0;k<pat.length;k++) if(pat[k] + oc !== gaps[k]){ ok = false; break; }
+          if(ok) consider(shape, r - i2, oc);
+        }
+      });
+    }
+    for(c=0;c<N;c++){
+      var gaps2 = [], colHas = false;
+      for(r=0;r<N;r++){
+        if(rows[r] & (1 << c)) colHas = true; else gaps2.push(r);
+      }
+      if(!colHas) continue;
+      SHAPES.forEach(function(shape){
+        for(var j=0;j<shape.wd;j++){
+          if(shape.colCounts[j] !== gaps2.length) continue;
+          var pat = shape.colCellRows[j], or = gaps2[0] - pat[0], ok = true;
+          for(var k=0;k<pat.length;k++) if(pat[k] + or !== gaps2[k]){ ok = false; break; }
+          if(ok) consider(shape, or, c - j);
+        }
+      });
+    }
+    return moves;
+  }
+  function searchEmptyingTrio(rows, used, depth, chosen, visited, ctx){
+    if(depth === 2){
+      var finals = finalEmptyingMoves(rows, used);
+      if(!finals.length) return null;
+      return chosen.concat(finals[Math.floor(Math.random()*finals.length)]);
+    }
+    if((++ctx.nodes & 3) === 0 && performance.now() > ctx.deadline){
+      ctx.aborted = true;
+      return null;
+    }
+    var key = depth + "|" + Object.keys(used).sort().map(function(k){
+      return k + ":" + used[k];
+    }).join(",") + "|" + rows.join(",");
+    if(visited[key]) return null;
+    visited[key] = 1;
+    var moves = candidateEmptyingMoves(rows, used, depth === 0 ? 16 : 14);
+    for(var i=0;i<moves.length;i++){
+      if(ctx.aborted) return null;
+      var move = moves[i];
+      if(depth === 0 && move.nextF > 34) continue;
+      if(depth === 1 && move.nextF > 22) continue;
+      var next = applyEmptyingMove(rows, move.placement).rows;
+      used[move.shape.idx] = (used[move.shape.idx] || 0) + 1;
+      chosen.push(move);
+      var found = searchEmptyingTrio(next, used, depth+1, chosen, visited, ctx);
+      if(found) return found;
+      chosen.pop();
+      used[move.shape.idx]--;
+    }
+    return null;
+  }
+  function buildEmptyingTrio(g){
+    var rows = g.map(function(row){
+      var m = 0;
+      for(var c=0;c<N;c++) if(row[c] !== null) m |= 1 << c;
+      return m;
+    });
+    var F = 0;
+    for(var r=0;r<N;r++) F += POP8[rows[r]];
+    if(F > 34) return null; // 太满时三块不可能清干净
+    // 时间上限内多试几轮随机顺序；超时立刻放弃，不卡刷新
+    var ctx = { deadline: performance.now() + 50, nodes: 0, aborted: false };
+    for(var attempt=0; attempt<12 && performance.now() < ctx.deadline; attempt++){
+      ctx.aborted = false;
+      var found = searchEmptyingTrio(rows, {}, 0, [], {}, ctx);
+      if(found) return found.map(function(m){ return m.shape; });
+      if(ctx.aborted) break;
+    }
+    return null;
+  }
   function makePiece(avoidColors, avoidShapes){
     var color;
     do{ color = Math.floor(Math.random()*COLORS.length); }
@@ -1402,29 +1632,64 @@
     return { shape: shape, color: color, used: false };
   }
   function refillTray(){
-    // 刷三块尽量给能刚好补满行列消除的形状：先按上面的偏向多刷几组候选，
-    // 按“刚好补满的块数 > 能消除的块数 > 铺路程度”打分，从高到低挑
-    // 第一组能全部放下的（低难度保证）；实在没有就给最好放的一组。
     shapeInfoCache = {}; // 棋盘变了，消除潜力重算
     var fill = boardFill();
+    // 随机彩蛋：刷新时随机尝试构造一组三个普通方块，存在一种
+    // 放法顺序能把整个棋盘消干净。不标记、不提示，看起来和普通
+    // 一组没区别，玩家放对了才发现整盘清空。棋盘越空越容易构造，
+    // 尝试概率也略高；太满时三块不可能清干净，直接走普通刷新，
+    // 构造不出来也走普通刷新。
+    if(Math.random() < (fill <= 0.28 ? 0.45 : 0.25) && fill <= 0.55){
+      var trio = buildEmptyingTrio(grid);
+      if(trio){
+        var trioColors = [];
+        pieces = trio.map(function(shape){
+          var color;
+          do{ color = Math.floor(Math.random()*COLORS.length); }
+          while(trioColors.indexOf(color) >= 0);
+          trioColors.push(color);
+          return { shape: shape, color: color, used: false };
+        });
+        // 打乱顺序，免得从左到右正好是解法顺序被看出来
+        for(var si=pieces.length-1; si>0; si--){
+          var sj = Math.floor(Math.random()*(si+1));
+          var tmp = pieces[si]; pieces[si] = pieces[sj]; pieces[sj] = tmp;
+        }
+        var exactN = 0, clearN = 0;
+        pieces.forEach(function(piece){
+          var info = pieceClearInfo(piece.shape);
+          if(info.exact) exactN++;
+          if(info.canClear) clearN++;
+        });
+        lastRefill = { exact: exactN, clear: clearN, playable: true, full: 1, emptying: true };
+        renderTray(true);
+        sndSpawn();
+        return;
+      }
+    }
+    // 普通刷新：刷三块尽量给能刚好补满行列消除的形状：先按上面的
+    // 偏向多刷几组候选，按“刚好补满的块数 > 能消除的块数 > 铺路
+    // 程度”打分，从高到低挑第一组能全部放下的（低难度保证）；
+    // 实在没有就给最好放的一组。
     var candidates = [];
     var maxAttempts = fill < 0.1 ? 24 : 48; // 开局没法消除，少刷几组不卡顿
     for(var attempt=0; attempt<maxAttempts; attempt++){
       var used = [], usedShapes = [], set = [];
       for(var i=0;i<3;i++){ var p = makePiece(used, usedShapes); used.push(p.color); usedShapes.push(p.shape); set.push(p); }
-      var exact = 0, clear = 0, setup = 0, cells = 0, fittable = 0;
+      var exact = 0, clear = 0, full = 0, setup = 0, cells = 0, fittable = 0;
       set.forEach(function(piece){
         var info = pieceClearInfo(piece.shape);
         if(info.exact) exact++;
         if(info.canClear) clear++;
+        if(info.fullClear) full++;
         if(info.fits) fittable++;
         setup += info.setup;
         cells += piece.shape.cells.length;
       });
-      var scoreSet = exact * 130 + clear * 55 + setup * 2.2 - cells * 1.2 + fittable * 8;
+      var scoreSet = exact * 130 + clear * 55 + full * 420 + setup * 2.2 - cells * 1.2 + fittable * 8;
       if(fill > 0.45) scoreSet -= Math.max(0, cells - 11) * 6; // 棋盘满时别给大块堵死
-      candidates.push({ set:set, score:scoreSet, exact:exact, clear:clear, fittable:fittable, cells:cells });
-      if(exact >= 2) break; // 两块都能刚好补满消除，够解压了，不再刷
+      candidates.push({ set:set, score:scoreSet, exact:exact, clear:clear, full:full, fittable:fittable, cells:cells });
+      if(exact >= 2 || full >= 1) break; // 有能一放全屏消除的，或两块都能刚好补满，够解压了
     }
     candidates.sort(function(a,b){ return b.score - a.score; });
     var chosen = null, chosenPlayable = false, checked = 0;
@@ -1439,7 +1704,8 @@
       chosen = candidates[0];
     }
     pieces = chosen.set;
-    lastRefill = { exact: chosen.exact, clear: chosen.clear, playable: chosenPlayable };
+    lastRefill = { exact: chosen.exact, clear: chosen.clear,
+      playable: chosenPlayable, full: chosen.full || 0, emptying: false };
     renderTray(true);
     sndSpawn();
   }
@@ -1742,12 +2008,24 @@
       if(fc) fullCols.push(cc);
     }
     var lineCount = fullRows.length + fullCols.length;
+    // 这一放会不会把整个棋盘消干净：剩下的格子全在被消除的行列里
+    var willFullClear = false;
+    if(lineCount > 0){
+      willFullClear = true;
+      for(rr=0;rr<N && willFullClear;rr++) for(cc=0;cc<N;cc++)
+        if(grid[rr][cc] !== null && fullRows.indexOf(rr) < 0 && fullCols.indexOf(cc) < 0){
+          willFullClear = false; break;
+        }
+    }
     // 声音先于画面：拖放落子时声音已在松手捕获阶段发出去
     // （soundDone），点选/键盘放置在这里、重绘棋盘之前发，
     // 不然画完 64 格再出声，耳朵就觉得慢半拍
     if(!soundDone){
       sndPlace();
-      if(lineCount > 0){
+      if(willFullClear){
+        sndFullClear();
+        placeNoteIdx += 2;
+      } else if(lineCount > 0){
         sndClear(lineCount, combo + 1); // combo 下面才 +1，这里先按 +1 后的算
         placeNoteIdx += 2; // 消除后音阶往上跳，更有成就感
       }
@@ -1791,6 +2069,7 @@
     comboGrace = false;
     if(combo > maxCombo) maxCombo = combo;
     linesTotal += lineCount;
+    if(willFullClear) fullClears++;
     var clearSet = {};
     fullRows.forEach(function(row){ for(var cc2=0;cc2<N;cc2++) clearSet[row+","+cc2] = 1; });
     fullCols.forEach(function(col){ for(var rr2=0;rr2<N;rr2++) clearSet[rr2+","+col] = 1; });
@@ -1805,16 +2084,16 @@
     var gained = clearCells.length * 10
       + (lineCount - 1) * 50
       + (combo - 1) * 30
-      + (fullClear ? 100 : 0);
+      + (fullClear ? 150 : 0);
     score += gained;
     // 消除声已在落子时和落子声一起发了，这里只震动
-    buzz(lineCount >= 2 || fullClear ? [35,45,75] : [30,40,55]); // 放下 + 消除震动
+    buzz(fullClear ? [45,40,90] : (lineCount >= 2 ? [35,45,75] : [30,40,55])); // 放下 + 消除震动，整盘消干净震得更久
 
     var singleWords = ["爽!","漂亮!","解压!","舒服!","治愈!","好解压!","消除!"];
     var names = ["",singleWords[Math.floor(Math.random()*singleWords.length)],"双消!","三消!","四消!","五消!"];
     var praise = combo >= 2 ? ("连消 ×" + combo + "!") : (names[lineCount] || (lineCount + "消!"));
     if(lineCount >= 2 && combo >= 2) praise = names[lineCount] + " 连消 ×" + combo + "!";
-    if(fullClear) praise = "全清啦!";
+    if(fullClear) praise = "全屏消除!";
     showPraise(praise, "+" + gained);
     floatScore(placed[0][0], placed[0][1], "+" + gained);
     flashLines(fullRows, fullCols);
@@ -1824,7 +2103,7 @@
     // 多消/全清棋盘轻轻震一下，单消只是脉冲一下
     boardWrap.classList.add(lineCount >= 2 || fullClear ? "board-shake" : "clear-pulse");
     scoreEl.classList.remove("pop"); void scoreEl.offsetWidth; scoreEl.classList.add("pop");
-    if(fullClear) confetti(90);
+    if(fullClear) confetti(120);
     else if(lineCount >= 2 || combo >= 3) confetti(46);
     else if(combo === 2) confetti(26);
     else confetti(12); // 单消也撒一点，不冷场
@@ -2026,7 +2305,17 @@
     var lines = fullLinesAfter(drag.piece.shape, drag.origin.r, drag.origin.c);
     var lc = lines.rows.length + lines.cols.length;
     if(lc > 0){
-      sndClear(lc, combo + 1);
+      // 这一放整盘消干净就奏全屏消除的音
+      var empties = drag.piece.shape.cells.every(function(cell){
+        return lines.rows.indexOf(drag.origin.r+cell[0]) >= 0 ||
+               lines.cols.indexOf(drag.origin.c+cell[1]) >= 0;
+      });
+      if(empties){
+        for(var rr=0;rr<N && empties;rr++) for(var cc=0;cc<N;cc++)
+          if(grid[rr][cc] !== null && lines.rows.indexOf(rr) < 0 && lines.cols.indexOf(cc) < 0)
+            empties = false;
+      }
+      if(empties) sndFullClear(); else sndClear(lc, combo + 1);
       placeNoteIdx += 2;
     }
   }
@@ -2287,7 +2576,7 @@
     grid = [];
     for(var r=0;r<N;r++){ grid.push([]); for(var c=0;c<N;c++) grid[r].push(null); }
     score = 0; shownScore = 0; combo = 0; maxCombo = 0; linesTotal = 0;
-    comboGrace = false; placeNoteIdx = 0;
+    comboGrace = false; placeNoteIdx = 0; fullClears = 0;
     locked = false; gameOver = false; selected = -1; kbOrigin = null;
     overlay.classList.remove("on");
     clearPreview();
