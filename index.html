@@ -46,7 +46,7 @@
     --slot-edge:rgba(255,255,255,.16);
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  html,body{margin:0;padding:0}
+  html,body{margin:0;padding:0;overflow-x:hidden}
   body{
     font-family:ui-rounded,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
     color:var(--ink);
@@ -54,6 +54,7 @@
     min-height:100dvh;
     user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
     overscroll-behavior:none;
+    overflow-x:hidden;
   }
   /* 背景柔光慢慢漂移，营造放松氛围 */
   body::before{
@@ -227,8 +228,9 @@
     background:var(--slot);border:2px dashed var(--slot-edge);
     display:flex;align-items:center;justify-content:center;position:relative;
     /* 整个框都是拖动区：手指按在框里任何位置（不只方块上）都能拖，
-       touch-action:none 防止浏览器把拖动当成滚动手势抢走 */
-    touch-action:none;
+       touch-action:none 防止浏览器把拖动当成滚动手势抢走。
+       overflow:hidden 裁掉方块出生放大时探出框外的部分，免得页面横向滚动 */
+    touch-action:none;overflow:hidden;
   }
   .slot.has-piece{cursor:grab}
   /* 这一块放下去就能消除：框边泛金光，解压的路直接标出来 */
@@ -452,11 +454,21 @@
     {s:["XXX","XX.","XX."],w:0.3},{s:["XXX",".XX",".XX"],w:0.3},
     {s:["XXX","X.X","XXX"],w:0.12}                                           // 空心方框，极少出现
   ];
-  SHAPES.forEach(function(sh){
+  SHAPES.forEach(function(sh, idx){
+    sh.idx = idx;
     sh.h = sh.s.length; sh.wd = sh.s[0].length; sh.cells = [];
     sh.s.forEach(function(row,r){
       for(var c=0;c<row.length;c++) if(row[c]==="X") sh.cells.push([r,c]);
     });
+    sh.rowCounts = sh.s.map(function(row){ return row.split("X").length - 1; });
+    sh.colCounts = [];
+    for(var cc=0;cc<sh.wd;cc++){
+      var n = 0;
+      for(var rr=0;rr<sh.h;rr++) if(sh.s[rr][cc]==="X") n++;
+      sh.colCounts.push(n);
+    }
+    sh.maxRowCount = Math.max.apply(null, sh.rowCounts);
+    sh.maxColCount = Math.max.apply(null, sh.colCounts);
   });
   var TOTAL_W = SHAPES.reduce(function(a,s){return a+s.w;},0);
 
@@ -487,16 +499,20 @@
   }
 
   /* ---------- 音效 ---------- */
-  // 出声走 Web Audio：页面打开时就把每个音效合成好、装进内存缓冲区，
-  // AudioContext 也先建好（挂起状态，不出声、不占会话）。手指一碰到
-  // 屏幕就在捕获阶段唤醒它，拖动方块这段时间足够通道激活；松手落子
-  // 只是把现成的缓冲区立刻播出去，不解码、不定位、不等播放器就绪，
-  // 所以刚打开的第一声和后面的声音一样快。以前用一堆 <audio> 播放器
-  // 轮换，打开时 32 个一起预载、第一次按下又同时静音预热好几个，
-  // 第一声要排队等通道，这就是“刚打开有延迟”的来源。
+  // 出声只走 Web Audio 一条通道，延迟压到最低的做法：
+  // 1) 页面打开时就建好 AudioContext（挂起状态，不出声、不占会话），
+  //    每个音效按硬件采样率合成好、装进内存缓冲区，松手落子只是把
+  //    现成的缓冲区立刻播出去，不解码、不定位、不重采样、不等就绪。
+  // 2) 手指一碰到屏幕（捕获阶段，比拿起方块还早）就唤醒上下文，并
+  //    立刻启动一段听不见的保活音源：iOS 的音频硬件是在第一个音源
+  //    启动时才真正上电的，只 resume 不出声，硬件要等到落子那一下
+  //    才启动，第一声就迟到。按下时先启动，拖动这段时间足够上电，
+  //    松手直接响。保活音源也让通道在玩的时候不休眠。
+  // 3) 不再用 <audio> 循环播放器保活：它按下时才启动媒体管线、抢占
+  //    并重配音频通道，第一声要排队，这是之前“打开有延迟”的主因。
   //
   // 静音开关开着也要响：唤醒前把音频会话设成 playback（和抖音同一类
-  // 媒体通道），再配一段听不见的极低音量循环音保活，双保险。
+  // 媒体通道，iOS 16.4+ 的 audioSession 接口）。
   // 切到别的软件音量不能被放大：切后台、失焦、关声音、60 秒没动静，
   // 都立刻停保活、挂起上下文、把会话交还系统，别的软件音量照旧。
   // 拿起方块不出声（用户要求）：按下只唤醒通道，不发任何声音。
@@ -504,7 +520,7 @@
   var audioReady = false; // 第一次手指按下之前不尝试出声
   var audioWanted = false; // 现在是否应该占着音频会话
   var placeNoteIdx = 0; // 下一个落子音的序号
-  var audioDebug = { plays: 0, lastKey: "", lastState: "", resumes: 0 };
+  var audioDebug = { plays: 0, lastKey: "", lastState: "", resumes: 0, lastPlayAt: 0, lastUpAt: 0 };
 
   // 全部音效的音符表 [频率, 延迟秒, 时长秒, 波形, 音量]。
   // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳；
@@ -519,7 +535,7 @@
   };
   PLACE_FREQS.forEach(function(f, idx){
     SOUND_NOTES["place" + idx] =
-      [[0, 0, 0.014, "click", 0.16],
+      [[0, 0, 0.014, "click", 0.2],
        [f, 0, 0.36, "triangle", 0.55], [f * 2, 0, 0.2, "sine", 0.22],
        [f * 3, 0, 0.1, "sine", 0.08], [f * 4, 0, 0.035, "sine", 0.2],
        [f * 6, 0, 0.02, "sine", 0.09], [150, 0, 0.09, "triangle", 0.24]];
@@ -539,9 +555,23 @@
     "place1", "clear1", "bad", "place2",
     "clear2", "place3", "clear3", "place4", "place5", "over"];
 
-  // 把音符表合成一段 PCM（22050Hz），打开页面时一次做完，之后出声零等待
+  // AudioContext 打开页面就建好（挂起等待第一次触摸唤醒）。
+  // latencyHint 尽量要最小的硬件缓冲：先试 0 秒，不认再退到 interactive。
+  var AudioCtor = window.AudioContext || window.webkitAudioContext;
+  var actx = null, masterGain = null, soundBuffers = {}, activeSources = [];
+  if(AudioCtor){
+    var hintTries = [{ latencyHint: 0 }, { latencyHint: "interactive" }, null];
+    for(var hi = 0; hi < hintTries.length && !actx; hi++){
+      try{ actx = hintTries[hi] ? new AudioCtor(hintTries[hi]) : new AudioCtor(); }
+      catch(e){ actx = null; }
+    }
+  }
+  // 音效直接按硬件采样率合成，播放时不用重采样，少一层处理就少一点延迟
+  var PCM_SR = actx ? actx.sampleRate : 22050;
+
+  // 把音符表合成一段 PCM，打开页面时一次做完，之后出声零等待
   function renderPcm(notes){
-    var sr = 22050, total = 0, i;
+    var sr = PCM_SR, total = 0, i;
     for(i = 0; i < notes.length; i++)
       total = Math.max(total, notes[i][1] + notes[i][2]);
     total += 0.04;
@@ -583,7 +613,7 @@
   var pcmByKey = {};
   SOUND_ORDER.forEach(function(key){ pcmByKey[key] = renderPcm(SOUND_NOTES[key]); });
 
-  // PCM 打包成 WAV 地址：保活循环和无 Web Audio 时的备用播放器用
+  // PCM 打包成 WAV 地址：无 Web Audio 时的备用播放器用
   function pcmToWavUrl(buf, sr){
     var len = buf.length, bytes = 44 + len * 2;
     var ab = new ArrayBuffer(bytes), v = new DataView(ab);
@@ -604,47 +634,8 @@
     return URL.createObjectURL(new Blob([ab], { type: "audio/wav" }));
   }
 
-  // 保活循环：40Hz、音量只有满格的千分之一点五，听不见，
-  // 但它一直在播，音频会话就保持在媒体通道，静音开关开着也响，
-  // 通道也不会休眠。只在玩的时候开，停的时机见 releaseAudioSession。
-  var warmEl = new Audio();
-  warmEl.preload = "auto";
-  warmEl.loop = true;
-  warmEl.volume = 1; // 声音本身极小；静音/音量 0 可能不算在播
-  warmEl.setAttribute("playsinline", "");
-  (function(){
-    var sr = 22050, len = sr / 2, buf = new Float32Array(len);
-    for(var i = 0; i < len; i++)
-      buf[i] = Math.sin(2 * Math.PI * 40 * i / sr) * 0.0015;
-    warmEl.src = pcmToWavUrl(buf, sr);
-  })();
-  try{ warmEl.load(); }catch(e){}
-  var warmStarting = false;
-  function startWarmLoop(){
-    if(muted || !audioReady || document.hidden) return;
-    if(!warmEl.paused || warmStarting) return;
-    warmStarting = true;
-    setTimeout(function(){ warmStarting = false; }, 900); // 久久没起来就允许下次手势重试
-    var done = function(){ warmStarting = false; };
-    try{
-      var p = warmEl.play();
-      if(p && p.then) p.then(done, done);
-      else done();
-    }catch(e){ done(); }
-  }
-  function stopWarmLoop(){
-    warmStarting = false;
-    try{ warmEl.pause(); }catch(e){}
-  }
-
-  // Web Audio 上下文和缓冲区：打开页面就建好，挂起等待第一次触摸唤醒。
-  // 主音量直通，不加压缩器（以前压缩器把声音压到几乎听不见）。
-  var AudioCtor = window.AudioContext || window.webkitAudioContext;
-  var actx = null, masterGain = null, soundBuffers = {}, activeSources = [];
-  if(AudioCtor){
-    try{ actx = new AudioCtor({ latencyHint: "interactive" }); }
-    catch(e){ try{ actx = new AudioCtor(); }catch(e2){ actx = null; } }
-  }
+  // 音效缓冲区装进上下文。主音量直通，不加压缩器
+  // （以前压缩器把声音压到几乎听不见）。
   if(actx){
     try{
       masterGain = actx.createGain();
@@ -652,7 +643,7 @@
       masterGain.connect(actx.destination);
       SOUND_ORDER.forEach(function(key){
         var pcm = pcmByKey[key];
-        var buffer = actx.createBuffer(1, pcm.length, 22050);
+        var buffer = actx.createBuffer(1, pcm.length, PCM_SR);
         if(buffer.copyToChannel) buffer.copyToChannel(pcm, 0);
         else buffer.getChannelData(0).set(pcm);
         soundBuffers[key] = buffer;
@@ -660,6 +651,38 @@
     }catch(e){
       actx = null; masterGain = null; soundBuffers = {};
     }
+  }
+
+  // 保活音源：25Hz、音量只有满格的万分之八，听不见也摸不着，
+  // 但它一直在播，音频硬件就保持上电、通道不休眠，落子声不用
+  // 等硬件启动。手指按下的第一时间启动（见 primeAudio），
+  // 只在玩的时候开，停的时机见 releaseAudioSession。
+  var keepAliveSrc = null, keepAliveBuf = null;
+  function startKeepAlive(){
+    if(!actx || muted || !audioReady || document.hidden || keepAliveSrc) return;
+    try{
+      if(!keepAliveBuf){
+        var sr = actx.sampleRate, len = sr;
+        keepAliveBuf = actx.createBuffer(1, len, sr);
+        var data = keepAliveBuf.getChannelData(0);
+        for(var i = 0; i < len; i++)
+          data[i] = Math.sin(2 * Math.PI * 25 * i / sr) * 0.0008;
+      }
+      var src = actx.createBufferSource();
+      src.buffer = keepAliveBuf;
+      src.loop = true;
+      src.connect(masterGain);
+      src.onended = function(){ if(keepAliveSrc === src) keepAliveSrc = null; };
+      keepAliveSrc = src;
+      src.start(0);
+    }catch(e){ keepAliveSrc = null; }
+  }
+  function stopKeepAlive(){
+    var src = keepAliveSrc;
+    keepAliveSrc = null;
+    if(!src) return;
+    try{ src.stop(0); }catch(e){}
+    try{ src.disconnect(); }catch(e){}
   }
 
   // 音频会话类型：玩的时候 playback（媒体通道，静音开关开着也响），
@@ -715,7 +738,7 @@
     if(actx || fallbackPools) return;
     fallbackPools = {};
     SOUND_ORDER.forEach(function(key){
-      var url = pcmToWavUrl(pcmByKey[key], 22050), pool = [];
+      var url = pcmToWavUrl(pcmByKey[key], PCM_SR), pool = [];
       for(var i = 0; i < 2; i++){
         var el = new Audio();
         el.preload = "auto";
@@ -851,7 +874,7 @@
   function releaseAudioSession(){
     audioWanted = false;
     clearTimeout(idleTimer); idleTimer = null;
-    stopWarmLoop();
+    stopKeepAlive();
     stopActiveSources();
     stopFallbackSounds();
     setSessionPlayback(false);
@@ -859,22 +882,23 @@
   }
   function stopAllSounds(){ releaseAudioSession(); }
   // 手指碰到屏幕的第一时间（捕获阶段，比拿起方块的处理还早）就唤醒，
-  // 拖动这段时间足够通道激活，松手落子直接出声。
+  // 并立刻启动保活音源让音频硬件上电，拖动这段时间足够激活，
+  // 松手落子直接出声，不等硬件启动。
   function primeAudio(){
     if(muted || document.hidden) return;
     audioReady = true;
     audioWanted = true;
     setSessionPlayback(true);
     resumeCtx();
+    startKeepAlive();
   }
   function ensureAudio(){
     if(muted || document.hidden) return;
     audioReady = true;
     audioWanted = true;
     setSessionPlayback(true);
-    if(actx) resumeCtx();
+    if(actx){ resumeCtx(); startKeepAlive(); }
     else unlockFallbackBatch();
-    startWarmLoop();
     armIdleStop();
   }
   ["pointerdown", "touchstart"].forEach(function(ev){
@@ -905,6 +929,7 @@
     armIdleStop();
     audioDebug.plays++;
     audioDebug.lastKey = key;
+    audioDebug.lastPlayAt = performance.now();
     if(actx && actx.state !== "closed" && soundBuffers[key]){
       audioDebug.lastState = actx.state;
       setSessionPlayback(true);
@@ -950,7 +975,14 @@
       resumes: audioDebug.resumes,
       contextState: actx ? actx.state : "fallback",
       sessionType: (navigator.audioSession && navigator.audioSession.type) || "",
-      warmPaused: warmEl.paused,
+      keepAliveOn: !!keepAliveSrc,
+      sampleRate: actx ? actx.sampleRate : 0,
+      baseLatencyMs: actx && actx.baseLatency ? Math.round(actx.baseLatency * 1000) : 0,
+      outputLatencyMs: actx && actx.outputLatency ? Math.round(actx.outputLatency * 1000) : 0,
+      upToPlayMs: audioDebug.lastUpAt ? Math.round((audioDebug.lastPlayAt - audioDebug.lastUpAt) * 10) / 10 : -1,
+      trayExact: lastRefill.exact,
+      trayClear: lastRefill.clear,
+      trayPlayable: lastRefill.playable,
       muted: muted,
       audioReady: audioReady
     };
@@ -1005,8 +1037,59 @@
     }
     return false;
   }
+  // 一块形状在当前棋盘上的消除潜力（刷块时算一次缓存住，棋盘不变不重算）：
+  // exact = 有一种放法能刚好补满行/列，且这块的每一格都在被消除的行列里，
+  // 放下整块一起消掉，就是“刚好对上然后消除”；canClear = 放下能消除；
+  // setup = 放下后最满的一行/列能堆到几格（开局没法消除时靠它铺路）。
+  var shapeInfoCache = {};
+  var lastRefill = { exact: 0, clear: 0, playable: false };
+  function pieceClearInfo(shape){
+    var cached = shapeInfoCache[shape.idx];
+    if(cached) return cached;
+    var rowFill = [], colFill = [], r, c;
+    for(r=0;r<N;r++){ rowFill.push(0); colFill.push(0); }
+    for(r=0;r<N;r++) for(c=0;c<N;c++)
+      if(grid[r][c] !== null){ rowFill[r]++; colFill[c]++; }
+    var info = { fits:false, canClear:false, exact:false, bestLines:0, setup:0 };
+    var maxRowFill = Math.max.apply(null, rowFill);
+    var maxColFill = Math.max.apply(null, colFill);
+    var clearPossible = maxRowFill + shape.maxRowCount >= N ||
+                        maxColFill + shape.maxColCount >= N;
+    outer:
+    for(r=0;r<N;r++) for(c=0;c<N;c++){
+      if(!canPlace(shape, r, c)) continue;
+      info.fits = true;
+      var couldClear = false, i, v;
+      for(i=0;i<shape.h;i++){
+        v = rowFill[r+i] + shape.rowCounts[i];
+        if(v > info.setup) info.setup = v;
+        if(v === N) couldClear = true;
+      }
+      for(i=0;i<shape.wd;i++){
+        v = colFill[c+i] + shape.colCounts[i];
+        if(v > info.setup) info.setup = v;
+        if(v === N) couldClear = true;
+      }
+      if(couldClear && clearPossible){
+        var lines = fullLinesAfter(shape, r, c);
+        var lc = lines.rows.length + lines.cols.length;
+        if(lc > 0){
+          info.canClear = true;
+          if(lc > info.bestLines) info.bestLines = lc;
+          var allIn = shape.cells.every(function(cell){
+            return lines.rows.indexOf(r+cell[0]) >= 0 || lines.cols.indexOf(c+cell[1]) >= 0;
+          });
+          if(allIn) info.exact = true;
+        }
+      }
+      if(info.exact && info.setup >= 7) break outer; // 已经是最好的了
+    }
+    if(info.setup > 7) info.setup = 7;
+    shapeInfoCache[shape.idx] = info;
+    return info;
+  }
   // 难度调低：棋盘越满越偏向小方块；放不下的形状几乎不给；
-  // 能直接消除一行的形状更容易刷到。
+  // 能刚好补满消除的形状最容易刷到，其次是能消除的。
   function randomShape(){
     var fill = boardFill();
     var weights = SHAPES.map(function(sh){
@@ -1015,8 +1098,11 @@
       else if(cells === 3) w *= 1 + fill * 0.9;
       else if(cells >= 6) w *= Math.max(0.15, 1 - fill * 1.0);
       else if(cells === 5) w *= Math.max(0.35, 1 - fill * 0.75);
-      if(!shapeFitsSomewhere(sh)) w *= 0.05;
-      else if(fill > 0.18 && shapeCanClear(sh)) w *= 2.8;
+      var info = pieceClearInfo(sh);
+      if(!info.fits) w *= 0.05;
+      else if(info.exact) w *= 9;
+      else if(info.canClear) w *= fill > 0.12 ? 4.5 : 2.5;
+      else if(fill < 0.2 && info.setup >= 5) w *= 1.6; // 开局给能把行列堆近满的形状铺路
       return w;
     });
     var total = weights.reduce(function(a,w){ return a + w; }, 0);
@@ -1078,26 +1164,44 @@
     return { shape: shape, color: color, used: false };
   }
   function refillTray(){
-    // 多试几组，优先给能全部放下的一组；棋盘越满，越要保证有一块能直接消除解围；
-    // 实在没有就给总格数最小、最能放的一组
-    var bestSet = null, fallbackSet = null, bestScore = -Infinity, playableFallback = null;
+    // 刷三块尽量给能刚好补满行列消除的形状：先按上面的偏向多刷几组候选，
+    // 按“刚好补满的块数 > 能消除的块数 > 铺路程度”打分，从高到低挑
+    // 第一组能全部放下的（低难度保证）；实在没有就给最好放的一组。
+    shapeInfoCache = {}; // 棋盘变了，消除潜力重算
     var fill = boardFill();
-    for(var attempt=0; attempt<40; attempt++){
+    var candidates = [];
+    var maxAttempts = fill < 0.1 ? 24 : 48; // 开局没法消除，少刷几组不卡顿
+    for(var attempt=0; attempt<maxAttempts; attempt++){
       var used = [], usedShapes = [], set = [];
       for(var i=0;i<3;i++){ var p = makePiece(used, usedShapes); used.push(p.color); usedShapes.push(p.shape); set.push(p); }
-      if(trayPlayable(set)){
-        if(fill < 0.45 || set.some(function(p){ return shapeCanClear(p.shape); })){
-          bestSet = set; break;
-        }
-        if(!playableFallback) playableFallback = set;
-        continue;
-      }
-      var cells = set.reduce(function(a,p){ return a + p.shape.cells.length; }, 0);
-      var fittable = set.filter(function(p){ return shapeFitsSomewhere(p.shape); }).length;
-      var scoreSet = fittable * 100 - cells;
-      if(scoreSet > bestScore){ bestScore = scoreSet; fallbackSet = set; }
+      var exact = 0, clear = 0, setup = 0, cells = 0, fittable = 0;
+      set.forEach(function(piece){
+        var info = pieceClearInfo(piece.shape);
+        if(info.exact) exact++;
+        if(info.canClear) clear++;
+        if(info.fits) fittable++;
+        setup += info.setup;
+        cells += piece.shape.cells.length;
+      });
+      var scoreSet = exact * 130 + clear * 55 + setup * 2.2 - cells * 1.2 + fittable * 8;
+      if(fill > 0.45) scoreSet -= Math.max(0, cells - 11) * 6; // 棋盘满时别给大块堵死
+      candidates.push({ set:set, score:scoreSet, exact:exact, clear:clear, fittable:fittable, cells:cells });
+      if(exact >= 2) break; // 两块都能刚好补满消除，够解压了，不再刷
     }
-    pieces = bestSet || playableFallback || fallbackSet;
+    candidates.sort(function(a,b){ return b.score - a.score; });
+    var chosen = null, chosenPlayable = false, checked = 0;
+    for(var k=0;k<candidates.length && checked<10;k++){
+      if(candidates[k].fittable < 3) continue; // 先挑三块现在都能放下的
+      checked++;
+      if(trayPlayable(candidates[k].set)){ chosen = candidates[k]; chosenPlayable = true; break; }
+    }
+    if(!chosen){
+      // 没有一组能全部放下：给能放的块最多、总格数最小的一组
+      candidates.sort(function(a,b){ return (b.fittable - a.fittable) || (a.cells - b.cells); });
+      chosen = candidates[0];
+    }
+    pieces = chosen.set;
+    lastRefill = { exact: chosen.exact, clear: chosen.clear, playable: chosenPlayable };
     renderTray(true);
     sndSpawn();
   }
@@ -1659,7 +1763,10 @@
     renderDrag();
   }
   function onDragUp(e){
-    if(drag && e.pointerId === drag.pointerId) finishDrag(false);
+    if(drag && e.pointerId === drag.pointerId){
+      audioDebug.lastUpAt = performance.now(); // 检查用：松手到出声的间隔
+      finishDrag(false);
+    }
   }
   function onDragCancel(e){
     // 系统打断手势（来电、切后台等）：方块飞回托盘，不误放
@@ -1671,8 +1778,8 @@
     window.removeEventListener("pointercancel", onDragCancel);
     if(drag.raf) cancelAnimationFrame(drag.raf);
     var d = drag; drag = null;
-    clearPreview();
     if(!d.moved){
+      clearPreview();
       d.ghost.remove();
       // 轻点：选中/取消选中，之后点棋盘放置
       if(!cancelled) selected = d.wasSelected ? -1 : d.index;
@@ -1680,10 +1787,12 @@
       renderTray(false);
       ensureAudio();
     } else if(!cancelled && d.valid && d.origin){
+      // 先放下出声，再清预览和幽灵：松手到声音之间不做任何 DOM 操作
+      if(!placePiece(d.index, d.origin.r, d.origin.c)) clearPreview(); // 内部先出声再重绘，并清预览
       d.ghost.remove();
-      placePiece(d.index, d.origin.r, d.origin.c); // 落子声先响
-      ensureAudio(); // 趁松手这个手势把通道唤醒/保活，声音已排好不会被顶掉
+      ensureAudio(); // 趁松手这个手势确认通道醒着，声音已排好不会被顶掉
     } else {
+      clearPreview();
       // 放不下不惩罚：方块轻轻飞回托盘（落点对准托盘里的原尺寸原位置）
       if(!cancelled) sndBad();
       ensureAudio();
