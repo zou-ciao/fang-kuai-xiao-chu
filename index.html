@@ -580,6 +580,19 @@
   var AudioCtor = window.AudioContext || window.webkitAudioContext;
   var actx = null, masterGain = null, soundBuffers = {}, activeSources = [];
   var unlockBuf = null;
+  // 媒体会话必须在建 AudioContext 之前设好。顺序反了——先建通道、
+  // 第一次按下时再把会话切成 playback——iOS 会把已有通道打断，
+  // resume 悬着不醒，刚打开放第一个方块就没声，非得再点一下空白、
+  // 等通道被换成新的才有声；关掉重开又重走一遍，所以时好时坏。
+  // 先设会话再建通道，第一次拖放就能醒。设会话本身不占通道，
+  // 通道没跑起来之前别的软件音量不受影响；切走时照样交还 auto。
+  var sessionPlayback = false;
+  try{
+    if(navigator.audioSession && navigator.audioSession.type !== "playback"){
+      navigator.audioSession.type = "playback";
+      sessionPlayback = true;
+    }
+  }catch(e){}
   function createCtx(){
     if(!AudioCtor) return null;
     var hintTries = [{ latencyHint: "interactive" }, null];
@@ -733,19 +746,25 @@
 
   // 音频会话类型：玩的时候 playback（媒体通道，静音开关开着也响），
   // 不玩了立刻交还 auto，别的软件音量不受影响、不会被放大。
-  var sessionPlayback = false;
+  // （sessionPlayback 在建通道前就声明并设好了，见上面。）
   function setSessionPlayback(on){
-    // 开的时候只要通道还没醒就每次都真设一遍：某一次设的 iOS
-    // 可能不认，只记标志会误以为已经设好了。
-    // 必须在 resume 之前设，通道醒来才直接走媒体通道（静音开关
-    // 开着也响）；通道已经醒着就不用重复设，免得系统重配通道。
-    if(on && sessionPlayback && actx && actx.state === "running") return;
-    if(!on && !sessionPlayback) return;
-    sessionPlayback = on;
+    var desired = on ? "playback" : "auto";
     try{
-      if(navigator.audioSession)
-        navigator.audioSession.type = on ? "playback" : "auto";
+      var sess = navigator.audioSession;
+      // 类型没变就绝不重复赋值：哪怕赋的是同一个值，在已有通道上
+      // 动会话也可能把通道打断、让 resume 悬住不醒。以前每次按下、
+      // 松手都真设一遍，正是第一个方块没声、要点空白才有声的原因。
+      if(sess && sess.type !== desired){
+        sess.type = desired;
+        // 会话真的切换了，已有通道就不可靠了：标记换新，下一次
+        // resumeCtx 在手势里于新会话下重建通道再唤醒，一次就醒。
+        // 切回 auto 时通道马上要挂起，同样标记，下次回来换新。
+        // 打开页面时若 iOS 不认预设的 playback，第一次按下走到
+        // 这里也会自动换新，不用等用户再点空白。
+        if(actx) needsRebuild = true;
+      }
     }catch(e){}
+    sessionPlayback = on;
   }
   function suspendCtx(){
     if(!actx || actx.state !== "running") return;
@@ -800,6 +819,10 @@
     try{
       var p = ctx.resume();
       if(p && p.then) p.then(function(){
+        // resume 说完成了通道却没真醒（iOS 打断时就是这样，状态
+        // 停在 suspended/interrupted）：标记换新，下面的重试或下
+        // 一次触摸直接换新通道，不再对着这个死通道反复 resume。
+        if(actx === ctx && ctx.state !== "running") needsRebuild = true;
         // 唤醒途中已经切走/关声音了：醒来立刻再挂起，不占会话
         if(actx === ctx && !audioWanted){ pendingSounds.length = 0; suspendCtx(); return; }
         // 醒来的这一刻把排队的声音播出去：刚打开的第一个落子声
@@ -820,6 +843,13 @@
          resumeRetries >= 4) return;
       lastResumeRetryAt = now;
       resumeRetries++;
+      // 通道被打断、或补了两次 resume 还没醒，说明这个通道的
+      // 唤醒悬住了：换一个新通道再唤醒，而不是对着死通道反复
+      // resume，更不用等用户点空白来触发换新。只是唤醒慢的
+      // 不急着换，免得把快醒的通道换掉反而更慢。排队的落子声
+      // 不丢，新通道醒来照样补播。
+      if(ctx.state === "interrupted" || resumeRetries >= 2)
+        needsRebuild = true;
       resumeCtx();
       unlockTick(true);
     }, 180);
