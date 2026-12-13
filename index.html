@@ -504,14 +504,17 @@
   //    每个音效按硬件采样率合成好、装进内存缓冲区，保活音源和解锁
   //    音源也预先排好。松手落子只是把现成的缓冲区立刻播出去，
   //    不解码、不定位、不重采样、不等就绪。
-  // 2) 手指一碰到屏幕（捕获阶段，比拿起方块还早），第一件事就是
-  //    resume 唤醒上下文——不重建上下文、不先改音频会话类型、不做
-  //    任何别的活，唤醒越早开始，拖动这段时间越够硬件上电，松手
-  //    直接响。以前按下时先重建上下文、拷贝缓冲区、改会话类型，
-  //    最后才 resume，快速拖放时通道还没醒，落子声只能排队等，
-  //    这就是浏览器里第一声总迟到的原因。
+  // 2) iPhone 上手指按下（touchstart/pointerdown）不算能解锁声音
+  //    的手势，只有松手（pointerup/touchend）和点击才算。所以
+  //    按下时先把音频会话设成 playback 并试着 resume（桌面浏览器
+  //    按下就能醒），真正的解锁在松手那一刻：捕获阶段先设会话、
+  //    resume、并在手势里真正启动一个无声帧——iOS 只认 resume
+  //    不够，必须有音源在手势里启动过才肯出声。以前把无声帧
+  //    提前在打开页面时排好、松手时不再启动，拖放就一直解锁
+  //    不了，非要点一次空白（走另一条重建通道的路）才有声。
   // 3) 松手落子的声音在捕获阶段的 pointerup 里就发出去，比落子
-  //    处理和画面重绘都早；排在当前时刻，不人为加等待。
+  //    处理和画面重绘都早；通道醒着就排在当前时刻直接响，还没
+  //    醒就排队，醒来的瞬间立刻补播，不人为加等待。
   // 4) 不再用 <audio> 循环播放器保活：它按下时才启动媒体管线、抢占
   //    并重配音频通道，第一声要排队。
   //
@@ -721,7 +724,12 @@
   // 不玩了立刻交还 auto，别的软件音量不受影响、不会被放大。
   var sessionPlayback = false;
   function setSessionPlayback(on){
-    if(sessionPlayback === on) return;
+    // 开的时候只要通道还没醒就每次都真设一遍：按下时设的那次不在
+    // 有效手势里，iOS 可能不认，只记标志会误以为已经设好了。
+    // 必须在 resume 之前设，通道醒来才直接走媒体通道（静音开关
+    // 开着也响）；通道已经醒着就不用重复设，免得系统重配通道。
+    if(on && sessionPlayback && actx && actx.state === "running") return;
+    if(!on && !sessionPlayback) return;
     sessionPlayback = on;
     try{
       if(navigator.audioSession)
@@ -749,14 +757,11 @@
   // 保底。以前每次打开都先重建再唤醒，重建的活全堵在唤醒前面，
   // 是第一声迟到的主因之一。
   var needsRebuild = false;
-  var resumeInFlightAt = 0; // 上一次 resume 发起的时刻，短时间内不重复发
   function rebuildContext(){
     if(!AudioCtor) return;
     var old = actx;
     stopKeepAlive();
     stopActiveSources();
-    unlockTicked = false; // 新上下文要在手势里重新解锁一次
-    resumeInFlightAt = 0;
     actx = createCtx();
     keepAliveBuf = null; // 缓冲区绑在旧上下文上，换新上下文要重做
     needsRebuild = false;
@@ -775,62 +780,49 @@
       if(!actx) return;
     }
     if(actx.state === "running"){ flushPendingSounds(); return; }
-    // 按下这一根手指会连着触发好几次唤醒（捕获、冒泡、拿起方块），
-    // 250ms 内只真正发一次 resume，其余直接返回，不让重复调用
-    // 排队拖慢真正的唤醒。超过 250ms 还没醒（比如松手落子时）
-    // 允许再发一次，不会像以前那样被“正在唤醒”一直挡住。
-    var nowMs = performance.now();
-    if(nowMs - resumeInFlightAt < 250) return;
-    resumeInFlightAt = nowMs;
+    // 每一次手势事件都无条件再 resume 一次，绝不去重、绝不设
+    // “正在唤醒”的标志挡后面的调用：iPhone 上按下那次 resume
+    // 不在有效手势里、会悬着不回来，松手那次才是真正能解锁的，
+    // 以前 250ms 去重把松手的 resume 挡掉，快速拖放就永远没声。
+    // 重复调用 resume 是安全的，通道醒了上面的判断就直接返回。
+    // 也不再因为 resume 悬着就标记重建：按下悬着是正常现象，
+    // 松手在有效手势里 resume + 启动无声帧就能解锁同一个通道，
+    // 重建只留给被系统打断（interrupted）或 resume 真报错时。
     audioDebug.resumes++;
     var ctx = actx;
     try{
       var p = ctx.resume();
       if(p && p.then) p.then(function(){
-        resumeInFlightAt = 0;
         // 唤醒途中已经切走/关声音了：醒来立刻再挂起，不占会话
         if(actx === ctx && !audioWanted){ pendingSounds.length = 0; suspendCtx(); return; }
         // 醒来的这一刻把排队的声音播出去：刚打开的第一个落子声
         // 就是在这里补上的，不会再被吞掉
         if(actx === ctx) flushPendingSounds();
       }, function(){
-        resumeInFlightAt = 0;
         if(actx === ctx) needsRebuild = true;
       });
-    }catch(e){ resumeInFlightAt = 0; needsRebuild = true; }
-    // 这次唤醒若没成功（iOS 上手指按下不算有效手势时，resume 会悬着
-    // 不回来也不报错），700ms 后标记待重建，下一次触摸换新上下文。
-    // 关键：绝不能用“正在唤醒”的标志挡住后面的唤醒——以前按下时发起
-    // 的 resume 悬着，松手落子时真正的唤醒被挡掉，快速拖放永远解锁
-    // 不了；没刷新前靠点按/慢拖解锁过所以有声，刷新后就一直没声。
-    // 现在每次触摸都无条件再唤醒一次，重复调用 resume 是安全的。
-    setTimeout(function(){
-      if(actx === ctx && ctx.state !== "running" && audioWanted)
-        needsRebuild = true;
-    }, 700);
+    }catch(e){ needsRebuild = true; }
   }
 
-  // 在手势里播一帧听不见的声音，是 iOS 上最经典的解锁动作：
-  // 通道没醒时每次触摸都试，醒了就不用再试了。
-  var unlockTicked = false;
+  // 在手势里真正启动一帧听不见的声音，是 iOS 解锁的硬条件：
+  // 只 resume 不够，必须有音源在有效手势（松手/点击）里启动过。
+  // 所以通道没醒时每一次手势事件都启动一帧，绝不能提前在打开
+  // 页面时排好就当解锁过了——那正是“拖第一个方块没声、点一下
+  // 空白才有声”的原因。通道醒了就不用再启动。
   function unlockTick(){
-    if(!actx || unlockTicked || !masterGain) return;
+    if(!actx || !masterGain || actx.state === "running") return;
+    audioDebug.ticks = (audioDebug.ticks || 0) + 1;
     try{
       var s = actx.createBufferSource();
       s.buffer = unlockBuf || actx.createBuffer(1, 1, actx.sampleRate);
       s.connect(masterGain);
-      s.start(0);
-      if(actx.state === "running") unlockTicked = true;
+      s.start(actx.currentTime);
     }catch(e){}
   }
-  // 页面打开就把保活和解锁音源排进挂起的上下文：时间线冻结时
-  // 它们不会被消耗，第一次 resume 的瞬间就开始播，硬件上电和
-  // 唤醒同时进行。按下时不用再创建这些东西，resume 是第一件事。
-  if(actx && !document.hidden){
-    startKeepAlive();
-    unlockTick();
-    unlockTicked = true; // 已预排，醒来即播，不用按下时再排一次
-  }
+  // 页面打开只把保活音源排进挂起的上下文：时间线冻结时它不会被
+  // 消耗，第一次 resume 的瞬间就开始播，硬件上电和唤醒同时进行。
+  // 解锁帧不在这里排，必须等松手/点击的手势里现场启动。
+  if(actx && !document.hidden) startKeepAlive();
   // 真正把一个音效播出去，就排在当前时刻，下一渲染量子出声，
   // 不人为加等待。绝不排到 0——通道刚醒时时钟可能已经跳过去了，
   // 排在过去的声音会被整段跳过，这正是第一声消失的一种方式。
@@ -1014,29 +1006,31 @@
     suspendCtx();
   }
   function stopAllSounds(){ releaseAudioSession(); }
-  // 手指碰到屏幕的第一时间（捕获阶段，比拿起方块的处理还早），
-  // 第一件事就是 resume 唤醒：改音频会话类型可能触发系统重配
-  // 通道，放在唤醒发起之后、拖动这段时间里完成，不堵唤醒前面。
+  // 手指碰到屏幕和松手的第一时间（捕获阶段，比拿起/落子的处理
+  // 还早）就解锁：先把会话设成 playback，再 resume，再在手势里
+  // 启动无声帧。按下那次在 iPhone 上不算有效手势、可能解锁不了，
+  // 但桌面浏览器按下就能醒，拖动期间通道先热着；松手那次是有效
+  // 手势，捕获阶段先解锁，紧接着落子声发出去，醒来瞬间补播。
   // 保活音源打开页面时已预排，醒来即播，硬件同时上电。
   function primeAudio(){
     if(muted || document.hidden) return;
     audioReady = true;
     audioWanted = true;
+    setSessionPlayback(true);
     resumeCtx();
     unlockTick();
     startKeepAlive();
-    setSessionPlayback(true);
   }
   function ensureAudio(){
     if(muted || document.hidden) return;
     audioReady = true;
     audioWanted = true;
-    if(actx){ resumeCtx(); unlockTick(); startKeepAlive(); }
     setSessionPlayback(true);
+    if(actx){ resumeCtx(); unlockTick(); startKeepAlive(); }
     if(!actx) unlockFallbackBatch(); // 重建失败时退到备用通道
     armIdleStop();
   }
-  ["pointerdown", "touchstart"].forEach(function(ev){
+  ["pointerdown", "touchstart", "pointerup", "touchend", "click"].forEach(function(ev){
     document.addEventListener(ev, primeAudio, { passive: true, capture: true });
   });
   // 按下、松手、点击都尝试唤醒：iOS 有时只认松手/点击那一下，
@@ -1124,6 +1118,7 @@
       lastKey: audioDebug.lastKey,
       lastState: audioDebug.lastState,
       resumes: audioDebug.resumes,
+      unlockTicks: audioDebug.ticks || 0,
       contextState: actx ? actx.state : "fallback",
       sessionType: (navigator.audioSession && navigator.audioSession.type) || "",
       keepAliveOn: !!keepAliveSrc,
