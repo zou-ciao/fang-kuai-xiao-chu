@@ -350,7 +350,29 @@
     {s:[".XX","XX."],w:4},{s:["XX.",".XX"],w:4},{s:["X.","XX",".X"],w:4},{s:[".X","XX","X."],w:4},
     {s:[".X.","XXX",".X."],w:1.5},
     {s:["X.X","XXX"],w:1.5},{s:["XXX","X.X"],w:1.5},{s:["XX","X.","XX"],w:1.5},{s:["XX",".X","XX"],w:1.5},
-    {s:["XX","XX","X."],w:2},{s:["XX","XX",".X"],w:2}
+    {s:["XX","XX","X."],w:2},{s:["XX","XX",".X"],w:2},
+    // ---- 新增类型：小而好放的多给，大块权重压低，整体难度不升 ----
+    {s:["X.",".X"],w:4},{s:[".X","X."],w:4},                                   // 斜着的两格
+    {s:["X..",".X.","..X"],w:2.2},{s:["..X",".X.","X.."],w:2.2},             // 斜三连
+    {s:["X...",".X..","..X.","...X"],w:0.7},{s:["...X","..X.",".X..","X..."],w:0.7}, // 斜四连
+    {s:["X.X",".X.","X.X"],w:0.5},                                            // 叉形
+    {s:["X.","XX","XX"],w:0.7},{s:[".X","XX","XX"],w:0.7},                   // P 形五格
+    {s:["XXX","XX."],w:0.7},{s:["XXX",".XX"],w:0.7},{s:["XX.","XXX"],w:0.7},{s:[".XX","XXX"],w:0.7},
+    {s:["X..","XX.",".XX"],w:0.6},{s:["..X",".XX","XX."],w:0.6},             // W 形五格
+    {s:[".XX","XX.","X.."],w:0.6},{s:["XX.",".XX","..X"],w:0.6},
+    {s:["XXX",".X.",".X."],w:0.65},{s:[".X.",".X.","XXX"],w:0.65},           // 大 T
+    {s:["X..","XXX","X.."],w:0.65},{s:["..X","XXX","..X"],w:0.65},
+    {s:["X..","XXX","..X"],w:0.5},{s:["..X","XXX","X.."],w:0.5},             // Z 形五格
+    {s:[".X.","XX.",".X.",".X."],w:0.45},{s:[".X.",".XX",".X.",".X."],w:0.45}, // Y 形五格
+    {s:["X.","XX","X.","X."],w:0.45},{s:[".X","XX",".X",".X"],w:0.45},
+    {s:["XX.","X.X",".XX"],w:0.4},{s:[".XX","X.X","XX."],w:0.4},             // 弯折五格
+    {s:["XXX.",".XXX"],w:0.4},{s:[".XXX","XXX."],w:0.4},                     // 长 Z 六格
+    {s:["X.","XX","XX",".X"],w:0.35},{s:[".X","XX","XX","X."],w:0.35},
+    {s:["XXXX","XXXX"],w:0.2},{s:["XX","XX","XX","XX"],w:0.2},               // 2×4 大长方，少出现
+    {s:["X.X","X.X","XXX"],w:0.25},{s:["XXX","X.X","X.X"],w:0.25},           // 大 U
+    {s:["XX.","XX.","XXX"],w:0.3},{s:[".XX",".XX","XXX"],w:0.3},             // 大 L 六格
+    {s:["XXX","XX.","XX."],w:0.3},{s:["XXX",".XX",".XX"],w:0.3},
+    {s:["XXX","X.X","XXX"],w:0.12}                                           // 空心方框，极少出现
   ];
   SHAPES.forEach(function(sh){
     sh.h = sh.s.length; sh.wd = sh.s[0].length; sh.cells = [];
@@ -662,11 +684,15 @@
     }
     return search(grid, [0,1,2]);
   }
-  function makePiece(avoidColors){
+  function makePiece(avoidColors, avoidShapes){
     var color;
     do{ color = Math.floor(Math.random()*COLORS.length); }
     while(avoidColors.indexOf(color) >= 0 && avoidColors.length < COLORS.length);
-    return { shape: randomShape(), color: color, used: false };
+    // 同一组三个尽量不重样，类型看起来更丰富
+    var shape = randomShape();
+    for(var tries=0; tries<6 && avoidShapes && avoidShapes.indexOf(shape) >= 0; tries++)
+      shape = randomShape();
+    return { shape: shape, color: color, used: false };
   }
   function refillTray(){
     // 多试几组，优先给能全部放下的一组；棋盘越满，越要保证有一块能直接消除解围；
@@ -674,8 +700,8 @@
     var bestSet = null, fallbackSet = null, bestScore = -Infinity, playableFallback = null;
     var fill = boardFill();
     for(var attempt=0; attempt<40; attempt++){
-      var used = [], set = [];
-      for(var i=0;i<3;i++){ var p = makePiece(used); used.push(p.color); set.push(p); }
+      var used = [], usedShapes = [], set = [];
+      for(var i=0;i<3;i++){ var p = makePiece(used, usedShapes); used.push(p.color); usedShapes.push(p.shape); set.push(p); }
       if(trayPlayable(set)){
         if(fill < 0.45 || set.some(function(p){ return shapeCanClear(p.shape); })){
           bestSet = set; break;
