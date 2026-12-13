@@ -372,31 +372,72 @@
   }
 
   /* ---------- 音效 ---------- */
-  var audioCtx = null, muted = false;
+  var audioCtx = null, masterGain = null, muted = false, audioUnlocked = false;
   function ensureAudio(){
+    // iOS：把音频会话设为 playback，静音开关打开时游戏声音也能响
+    try{ if(navigator.audioSession) navigator.audioSession.type = "playback"; }catch(e){}
     if(!audioCtx){
-      try{ audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){}
+      try{
+        var AC = window.AudioContext || window.webkitAudioContext;
+        try{ audioCtx = new AC({ latencyHint: "interactive" }); }
+        catch(e2){ audioCtx = new AC(); }
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.9;
+        var comp = audioCtx.createDynamicsCompressor();
+        masterGain.connect(comp);
+        comp.connect(audioCtx.destination);
+      }catch(e){ audioCtx = null; }
     }
-    if(audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    if(audioCtx){
+      if(audioCtx.state !== "running"){
+        var p = audioCtx.resume();
+        if(p && p.catch) p.catch(function(){});
+      }
+      if(!audioUnlocked){
+        // iOS 解锁：在用户手势里播一段无声 buffer，之后合成音效才出得来
+        try{
+          var buf = audioCtx.createBuffer(1, 1, 22050);
+          var src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioCtx.destination);
+          src.start(0);
+          audioUnlocked = true;
+        }catch(e){}
+      }
+    }
   }
+  // 任意一次触摸/点击都尝试解锁并恢复音频（覆盖 iOS 只认 touchend/click 的情况，
+  // 以及来电等打断后上下文被挂起的情况）
+  ["pointerdown","touchend","click"].forEach(function(ev){
+    document.addEventListener(ev, ensureAudio, { passive:true });
+  });
+  document.addEventListener("visibilitychange", function(){
+    if(!document.hidden && audioCtx && audioCtx.state !== "running"){
+      var p = audioCtx.resume();
+      if(p && p.catch) p.catch(function(){});
+    }
+  });
   function tone(freq, dur, type, gain, delay){
-    if(muted || !audioCtx) return;
-    var t = audioCtx.currentTime + (delay||0);
+    if(muted) return;
+    if(!audioCtx) ensureAudio();
+    if(!audioCtx) return;
+    if(audioCtx.state !== "running") ensureAudio();
+    var t = audioCtx.currentTime + 0.02 + (delay||0);
     var o = audioCtx.createOscillator(), g = audioCtx.createGain();
     o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
-    g.gain.setValueAtTime(gain || 0.12, t);
+    g.gain.setValueAtTime(gain || 0.2, t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(audioCtx.destination);
+    o.connect(g); g.connect(masterGain || audioCtx.destination);
     o.start(t); o.stop(t + dur + 0.02);
   }
-  function sndPlace(){ tone(180, .12, "triangle", .18); tone(320, .08, "sine", .08, .02); }
+  function sndPlace(){ tone(220, .12, "triangle", .3); tone(440, .09, "sine", .16, .02); }
   function sndClear(lines, cmb){
     var base = 523 + (cmb-1)*60;
-    for(var i=0;i<3+lines;i++) tone(base * Math.pow(1.26,i), .22, "triangle", .13, i*.055);
+    for(var i=0;i<3+lines;i++) tone(base * Math.pow(1.26,i), .22, "triangle", .22, i*.055);
   }
-  function sndBad(){ tone(140, .16, "sawtooth", .05); }
-  function sndOver(){ [392,330,262,196].forEach(function(f,i){ tone(f,.35,"triangle",.12,i*.17); }); }
-  function sndSpawn(){ tone(660,.1,"sine",.06); tone(880,.12,"sine",.06,.07); }
+  function sndBad(){ tone(140, .16, "sawtooth", .09); }
+  function sndOver(){ [392,330,262,196].forEach(function(f,i){ tone(f,.35,"triangle",.2,i*.17); }); }
+  function sndSpawn(){ tone(660,.1,"sine",.1); tone(880,.12,"sine",.1,.07); }
 
   /* ---------- 核心逻辑 ---------- */
   function randomShape(){
@@ -831,6 +872,7 @@
     kbOrigin = {r:0,c:0};
   }
   document.addEventListener("keydown", function(e){
+    ensureAudio();
     if(gameOver){ if(e.key === "Enter" || e.key === " ") newGame(); return; }
     if(e.key >= "1" && e.key <= "3"){
       var i = +e.key - 1;
