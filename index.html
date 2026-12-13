@@ -128,7 +128,25 @@
     from{filter:brightness(1.25) saturate(1.15)}
     to{filter:brightness(1.75) saturate(1.35)}
   }
-  .cell.placed{animation:land .3s cubic-bezier(.2,1.4,.4,1)}
+  .cell.placed{animation:land .34s cubic-bezier(.2,1.4,.4,1) backwards}
+  /* 差一格就满的行/列：空格轻轻发光，勾着人去补上它 */
+  .cell.almost{
+    background:#2e3868;
+    box-shadow:inset 0 0 0 2px rgba(255,224,130,.6), 0 0 14px rgba(255,210,90,.4);
+    animation:almostpulse 1.15s ease-in-out infinite alternate;
+  }
+  @keyframes almostpulse{
+    from{box-shadow:inset 0 0 0 2px rgba(255,224,130,.35), 0 0 6px rgba(255,210,90,.18)}
+    to{box-shadow:inset 0 0 0 2px rgba(255,224,130,.85), 0 0 18px rgba(255,210,90,.55)}
+  }
+  .cell.almost.will-clear{
+    animation:willclear .42s ease-in-out infinite alternate;
+    box-shadow:inset 0 0 0 2px #fff, 0 0 16px rgba(255,255,255,.9);
+  }
+  .ripple{
+    position:absolute;border:3px solid rgba(255,255,255,.8);border-radius:50%;
+    pointer-events:none;z-index:5;transform:translate(-50%,-50%);
+  }
   @keyframes land{
     0%{transform:scale(1.22,.78)}
     45%{transform:scale(.94,1.1)}
@@ -183,6 +201,15 @@
     touch-action:none;
   }
   .slot.has-piece{cursor:grab}
+  /* 这一块放下去就能消除：框边泛金光，解压的路直接标出来 */
+  .slot.can-clear{
+    border-color:rgba(255,214,90,.75);
+    animation:slotglow 1.5s ease-in-out infinite alternate;
+  }
+  @keyframes slotglow{
+    from{box-shadow:0 0 8px rgba(255,205,80,.15), inset 0 0 10px rgba(255,205,80,.06)}
+    to{box-shadow:0 0 22px rgba(255,205,80,.42), inset 0 0 20px rgba(255,205,80,.16)}
+  }
   .slot.has-piece:active{cursor:grabbing}
   .slot.selected{border-color:var(--accent);border-style:solid;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
   .piece{
@@ -260,7 +287,7 @@
   }
   @media (prefers-reduced-motion: reduce){
     .cell.placed,.piece.spawn,.praise.show,.piece.shake,body::before,
-    .cell.will-clear,.board-wrap.clear-pulse .board{animation:none}
+    .cell.will-clear,.cell.almost,.slot.can-clear,.board-wrap.clear-pulse .board{animation:none}
     .praise.show{opacity:1}
   }
 </style>
@@ -480,11 +507,12 @@
       makeSound(clearNotes(740, 7), 0.85)
     ],
     bad: makeSound([[196, 0, 0.14, "sine", 0.14]], 0.2),
+    almost: makeSound([[1175, 0, 0.22, "sine", 0.1], [1568, 0.06, 0.28, "sine", 0.08]], 0.45),
     spawn: makeSound([[660, 0, 0.1, "sine", 0.16], [880, 0.07, 0.12, "sine", 0.16]], 0.32),
     over: makeSound([[392, 0, 0.35, "triangle", 0.38], [330, 0.17, 0.35, "triangle", 0.38],
                      [262, 0.34, 0.35, "triangle", 0.38], [196, 0.51, 0.5, "triangle", 0.38]], 1.1)
   };
-  var ALL_SOUNDS = [SOUNDS.bad, SOUNDS.spawn, SOUNDS.over].concat(SOUNDS.place, SOUNDS.clear);
+  var ALL_SOUNDS = [SOUNDS.bad, SOUNDS.spawn, SOUNDS.over, SOUNDS.almost].concat(SOUNDS.place, SOUNDS.clear);
   function primeSound(s){
     if(s.primed || s.priming) return;
     s.priming = true;
@@ -511,44 +539,108 @@
   // 没有 HTMLAudio play() + seek 回 0 的那段延迟。
   // 按下拿起方块那一刻（手势内）创建/恢复 AudioContext 并完成解码，
   // 松手放下时缓冲已经就绪。WebAudio 没解锁成功时才退回 HTMLAudio 元素。
-  var actx = null, decoding = false;
+  var actx = null, decoding = false, audioStale = false;
+  function decodeAllSounds(){
+    if(!actx || decoding) return;
+    decoding = true;
+    var ctx = actx;
+    ALL_SOUNDS.forEach(function(s){
+      try{
+        ctx.decodeAudioData(s.wav.slice(0), function(buf){
+          if(actx === ctx) s.buffer = buf; // 通道已重建时，旧解码结果不要串进来
+        }, function(){});
+      }catch(e){}
+    });
+  }
+  // 在手势里往通道里送一个无声采样，iOS 才算真正把输出打开
+  function kickAudio(){
+    if(!actx) return;
+    try{
+      var src = actx.createBufferSource();
+      src.buffer = actx.createBuffer(1, 1, actx.sampleRate);
+      var g = actx.createGain(); g.gain.value = 0;
+      src.connect(g); g.connect(actx.destination);
+      src.start(0);
+    }catch(e){}
+  }
+  function resumeAudio(){
+    if(!actx) return null;
+    if(actx.state === "running") return Promise.resolve();
+    var p = null;
+    try{ p = actx.resume(); }catch(e){}
+    if(p && p.catch) p.catch(function(){});
+    return p;
+  }
   function initWebAudio(){
     if(actx){
-      if(actx.state !== "running"){ try{ actx.resume(); }catch(e){} }
+      if(actx.state !== "running"){ resumeAudio(); kickAudio(); }
       return;
     }
     var AC = window.AudioContext || window.webkitAudioContext;
     if(!AC) return;
     try{ actx = new AC({ latencyHint: "interactive" }); }
     catch(e){ try{ actx = new AC(); }catch(e2){ actx = null; return; } }
-    if(actx.state !== "running"){ try{ actx.resume(); }catch(e){} }
-    if(decoding) return;
-    decoding = true;
+    var ctx = actx;
+    ctx.onstatechange = function(){
+      // 来电、切后台等会把通道打断（iOS 的 interrupted），标记待重建
+      if(actx === ctx && (ctx.state === "interrupted" || ctx.state === "closed")) markAudioStale();
+    };
+    resumeAudio();
+    kickAudio();
+    decodeAllSounds();
+  }
+  // 切后台的坑：iOS 会挂起/打断 AudioContext，回来后它有时 state 显示
+  // running 却不出声，HTMLAudio 的解锁也可能被系统收回，光 resume() 救不回来。
+  // 所以一进后台就把整条音频通道标记为失效，下一次手指按下（手势内）
+  // 直接重建一个全新的 AudioContext 并重新解锁全部音效，和首次打开走同一条路。
+  function markAudioStale(){
+    audioStale = true;
     ALL_SOUNDS.forEach(function(s){
-      try{
-        actx.decodeAudioData(s.wav.slice(0), function(buf){ s.buffer = buf; }, function(){});
-      }catch(e){}
+      s.token++; s.primed = false; s.priming = false;
+      try{ s.el.pause(); }catch(e){}
     });
   }
   function ensureAudio(){
+    if(audioStale){
+      audioStale = false;
+      if(actx){
+        var old = actx; actx = null; decoding = false;
+        ALL_SOUNDS.forEach(function(s){ s.buffer = null; s.source = null; });
+        try{ old.onstatechange = null; }catch(e){}
+        try{ var cp = old.close(); if(cp && cp.catch) cp.catch(function(){}); }catch(e){}
+      }
+    }
     initWebAudio();
     ALL_SOUNDS.forEach(primeSound); // HTMLAudio 兜底通道照常预解锁
   }
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
     document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
   });
+  document.addEventListener("visibilitychange", function(){
+    if(document.hidden) markAudioStale();
+    else if(actx) resumeAudio(); // 先试着恢复；audioStale 保持，下次按下时重建兜底
+  });
+  window.addEventListener("pagehide", markAudioStale);
+  window.addEventListener("pageshow", function(e){ if(e.persisted) markAudioStale(); });
+  window.addEventListener("blur", markAudioStale);
+  function playViaWebAudio(s){
+    try{
+      var src = actx.createBufferSource();
+      src.buffer = s.buffer;
+      src.connect(actx.destination);
+      src.start(0);
+      s.source = src;
+      return true;
+    }catch(e){ return false; }
+  }
   function playSound(s){
     if(muted) return;
-    if(actx && actx.state === "running" && s.buffer){
-      try{
-        var src = actx.createBufferSource();
-        src.buffer = s.buffer;
-        src.connect(actx.destination);
-        src.start(0);
-        s.source = src;
-        return;
-      }catch(e){ /* 落到下面的兜底 */ }
-    }
+    if(actx && actx.state === "running" && s.buffer && playViaWebAudio(s)) return;
+    // 通道还没恢复好（刚从后台回来、缓冲还在解码等）：踢一脚恢复，
+    // 同时用 HTMLAudio 兜底出声；兜底也失败就在恢复后 900ms 内补播一次，
+    // 不让这一下落得没声音。
+    if(actx) resumeAudio();
+    var startedAt = Date.now();
     s.token++; s.priming = false; s.primed = true;
     s.el.muted = false;
     // 播完的元素 play() 会自动从头播，跳过 seek 少一段延迟；
@@ -557,8 +649,15 @@
       try{ s.el.currentTime = 0; }catch(e){}
     }
     var p;
-    try{ p = s.el.play(); }catch(e){ return; }
-    if(p && p.catch) p.catch(function(){ s.primed = false; });
+    try{ p = s.el.play(); }catch(e){ p = null; }
+    if(p && p.catch) p.catch(function(){
+      s.primed = false;
+      (function retry(){
+        if(muted || Date.now() - startedAt > 900) return;
+        if(actx && actx.state === "running" && s.buffer){ playViaWebAudio(s); return; }
+        setTimeout(retry, 120);
+      })();
+    });
   }
   function stopAllSounds(){
     ALL_SOUNDS.forEach(function(s){
@@ -577,6 +676,7 @@
   function sndBad(){ playSound(SOUNDS.bad); }
   function sndOver(){ playSound(SOUNDS.over); }
   function sndSpawn(){ playSound(SOUNDS.spawn); }
+  function sndAlmost(){ playSound(SOUNDS.almost); }
 
   /* ---------- 震动 ---------- */
   // 安卓用 navigator.vibrate；iPhone 的 Safari 不支持它，
@@ -767,16 +867,59 @@
     el.style.setProperty("--c2", COLORS[color][1]);
     el.style.setProperty("--c0", COLORS[color][2]);
   }
+  // 差一格就满的行/列的空格位置
+  function almostGaps(){
+    var gaps = [], r, c, filled, gap;
+    for(r=0;r<N;r++){
+      filled = 0; gap = -1;
+      for(c=0;c<N;c++){ if(grid[r][c] !== null) filled++; else gap = c; }
+      if(filled === N-1) gaps.push([r, gap]);
+    }
+    for(c=0;c<N;c++){
+      filled = 0; gap = -1;
+      for(r=0;r<N;r++){ if(grid[r][c] !== null) filled++; else gap = r; }
+      if(filled === N-1) gaps.push([gap, c]);
+    }
+    return gaps;
+  }
   function renderBoard(placedCells){
     for(var r=0;r<N;r++) for(var c=0;c<N;c++){
       var el = cellEls[r][c], v = grid[r][c];
       el.className = "cell" + (v !== null ? " filled" : "");
+      el.style.animationDelay = "";
       if(v !== null) setBlockColor(el, v);
       else { el.style.removeProperty("--c1"); el.style.removeProperty("--c2"); el.style.removeProperty("--c0"); }
     }
-    if(placedCells) placedCells.forEach(function(rc){
-      cellEls[rc[0]][rc[1]].classList.add("placed");
-    });
+    almostGaps().forEach(function(rc){ cellEls[rc[0]][rc[1]].classList.add("almost"); });
+    if(placedCells){
+      // 落子从中心向外逐格弹跳，像水面涟漪一样散开
+      var cr = 0, cc = 0;
+      placedCells.forEach(function(rc){ cr += rc[0]; cc += rc[1]; });
+      cr /= placedCells.length; cc /= placedCells.length;
+      placedCells.forEach(function(rc){
+        var el = cellEls[rc[0]][rc[1]];
+        var dist = Math.abs(rc[0]-cr) + Math.abs(rc[1]-cc);
+        el.style.animationDelay = Math.min(dist * 30, 150) + "ms";
+        el.classList.add("placed");
+      });
+    }
+  }
+  // 落子/消除时扩散一圈波纹
+  function rippleAt(r, c, color, big){
+    var cell = cellEls[Math.max(0,Math.min(N-1,Math.round(r)))][Math.max(0,Math.min(N-1,Math.round(c)))];
+    var wrapRect = boardWrap.getBoundingClientRect(), rect = cell.getBoundingClientRect();
+    var el = document.createElement("div");
+    el.className = "ripple";
+    el.style.left = (rect.left - wrapRect.left + rect.width/2) + "px";
+    el.style.top = (rect.top - wrapRect.top + rect.height/2) + "px";
+    el.style.width = rect.width + "px";
+    el.style.height = rect.height + "px";
+    el.style.borderColor = color;
+    boardWrap.appendChild(el);
+    el.animate([
+      { transform:"translate(-50%,-50%) scale(.55)", opacity:.85 },
+      { transform:"translate(-50%,-50%) scale(" + (big ? 4.6 : 2.7) + ")", opacity:0 }
+    ], { duration: big ? 720 : 540, easing:"cubic-bezier(.2,.7,.3,1)" }).onfinish = function(){ el.remove(); };
   }
   function pieceGridEl(piece, cellPx, gapPx){
     var sh = piece.shape;
@@ -802,6 +945,7 @@
       slot.classList.toggle("selected", selected === i);
       var p = pieces[i];
       slot.classList.toggle("has-piece", !!(p && !p.used));
+      slot.classList.toggle("can-clear", !!(p && !p.used && !gameOver && grid && shapeCanClear(p.shape)));
       if(!p || p.used) continue;
       var maxDim = Math.max(p.shape.wd, p.shape.h);
       var avail = Math.max(76, Math.min(slot.clientWidth, slot.clientHeight) - 6);
@@ -858,11 +1002,13 @@
   function burst(r, c, color){
     var cell = cellEls[r][c], wrapRect = boardWrap.getBoundingClientRect(), rect = cell.getBoundingClientRect();
     var cx = rect.left - wrapRect.left + rect.width/2, cy = rect.top - wrapRect.top + rect.height/2;
-    for(var i=0;i<5;i++){
+    for(var i=0;i<6;i++){
       var p = document.createElement("div");
       p.className = "particle" + (i % 2 ? " round" : "");
+      var sz = 8 + Math.random()*7;
+      p.style.width = sz + "px"; p.style.height = sz + "px";
       p.style.left = cx + "px"; p.style.top = cy + "px";
-      p.style.background = i === 4 ? "#ffffff" : COLORS[color][i % 3];
+      p.style.background = i === 5 ? "#ffffff" : COLORS[color][i % 3];
       boardWrap.appendChild(p);
       var ang = Math.random()*Math.PI*2, dist = 30 + Math.random()*52;
       var midX = Math.cos(ang)*dist*0.6, midY = Math.sin(ang)*dist*0.6 - 14;
@@ -966,6 +1112,9 @@
     score += piece.shape.cells.length;
     sndPlace();
     renderBoard(placed);
+    var centerR = 0, centerC = 0;
+    placed.forEach(function(rc){ centerR += rc[0]; centerC += rc[1]; });
+    rippleAt(centerR/placed.length, centerC/placed.length, COLORS[piece.color][0], false);
     renderTray(false);
 
     var fullRows = [], fullCols = [], rr, cc;
@@ -992,6 +1141,14 @@
 
     if(lineCount === 0){
       buzz(25); // 放下震动
+      // 刚把一行/列凑到差一格：空格发光处轻轻叮一声，勾着下一步补上
+      var gaps = almostGaps().filter(function(g){
+        return placed.some(function(rc){ return rc[0] === g[0] || rc[1] === g[1]; });
+      });
+      if(gaps.length) setTimeout(function(){
+        sndAlmost();
+        gaps.forEach(function(g){ burst(g[0], g[1], piece.color); });
+      }, 130);
       // 连消宽容一次：断一次不立刻清零，下一次消除还能接上
       if(combo > 0 && !comboGrace) comboGrace = true;
       else { combo = 0; comboGrace = false; }
@@ -1024,7 +1181,7 @@
     placeNoteIdx += 2; // 消除后音阶往上跳，更有成就感
     buzz(lineCount >= 2 || fullClear ? [35,45,75] : [30,40,55]); // 放下 + 消除震动
 
-    var singleWords = ["爽!","漂亮!","解压!","消除!"];
+    var singleWords = ["爽!","漂亮!","解压!","舒服!","治愈!","好解压!","消除!"];
     var names = ["",singleWords[Math.floor(Math.random()*singleWords.length)],"双消!","三消!","四消!","五消!"];
     var praise = combo >= 2 ? ("连消 ×" + combo + "!") : (names[lineCount] || (lineCount + "消!"));
     if(lineCount >= 2 && combo >= 2) praise = names[lineCount] + " 连消 ×" + combo + "!";
@@ -1032,11 +1189,13 @@
     showPraise(praise, "+" + gained);
     floatScore(placed[0][0], placed[0][1], "+" + gained);
     flashLines(fullRows, fullCols);
+    rippleAt(centerR/placed.length, centerC/placed.length, "rgba(255,255,255,.9)", true);
     boardWrap.classList.remove("clear-pulse");
     void boardWrap.offsetWidth;
     boardWrap.classList.add("clear-pulse");
-    if(fullClear) confetti(46);
-    else if(lineCount >= 2 || combo >= 3) confetti(26);
+    if(fullClear) confetti(62);
+    else if(lineCount >= 2 || combo >= 3) confetti(36);
+    else if(combo === 2) confetti(18);
 
     // 从刚放下的方块向外波浪式逐格爆开
     clearCells.forEach(function(rc){
@@ -1133,7 +1292,7 @@
       finalDX: ghostW/2,
       finalDY: e.pointerType === "touch" ? ghostH + 54 : ghostH/2,
       srcScale: Math.min(1, Math.max(0.5, (srcRect.width - 20) / ghostW)),
-      curScale: 1, liftAt: performance.now(), raf: 0, lastOriginKey: undefined,
+      curScale: 1, tilt: 0, liftAt: performance.now(), raf: 0, lastOriginKey: undefined,
       ghostLeft:0, ghostTop:0, origin:null, valid:false, buzzedValid:false, downAt:Date.now(),
       wasSelected: selected === index
     };
@@ -1161,12 +1320,16 @@
     var k = 1 - Math.pow(1 - t, 3); // easeOutCubic：先快后慢地升起
     var dx = drag.grabDX + (drag.finalDX - drag.grabDX) * k;
     var dy = drag.grabDY + (drag.finalDY - drag.grabDY) * k;
-    drag.curScale = drag.srcScale + (1 - drag.srcScale) * k;
+    // 拿起时轻微过冲回弹；拖动中顺着横向速度微微倾斜，
+    // 吸附到能放的位置时立刻回正对齐预览格
+    drag.curScale = drag.srcScale + (1 - drag.srcScale) * k + Math.sin(k * Math.PI) * 0.035;
+    drag.tilt *= 0.88;
     drag.ghostLeft = drag.lastX - dx;
     drag.ghostTop = drag.lastY - dy;
     // 只写 transform，浏览器直接合成，不重排版、不重绘
     drag.ghost.style.transform =
       "translate3d(" + drag.ghostLeft + "px," + drag.ghostTop + "px,0)" +
+      " rotate(" + (drag.valid ? 0 : drag.tilt) + "deg)" +
       " scale(" + drag.curScale + ")";
     // 预览只在吸附的格子变化时重算，同一格内移动零 DOM 操作
     var origin = drag.moved ? dragOrigin(drag) : null;
@@ -1190,6 +1353,8 @@
       var list = e.getCoalescedEvents();
       if(list.length) ev = list[list.length - 1];
     }
+    drag.tilt = Math.max(-7, Math.min(7,
+      drag.tilt * 0.65 + Math.max(-18, Math.min(18, ev.clientX - drag.lastX)) * 0.24));
     drag.lastX = ev.clientX;
     drag.lastY = ev.clientY;
     if(!drag.moved){
@@ -1236,7 +1401,7 @@
       d.ghost.classList.remove("snap","invalid");
       locked = true;
       var anim = d.ghost.animate([
-        { transform:"translate3d(" + d.ghostLeft + "px," + d.ghostTop + "px,0) scale(" + d.curScale + ")", opacity:1 },
+        { transform:"translate3d(" + d.ghostLeft + "px," + d.ghostTop + "px,0) rotate(" + (d.valid ? 0 : d.tilt) + "deg) scale(" + d.curScale + ")", opacity:1 },
         { transform:"translate3d(" + tx + "px," + ty + "px,0) scale(" + (contentW/d.ghostW) + "," + (contentH/d.ghostH) + ")", opacity:.95 }
       ], { duration:240, easing:"cubic-bezier(.3,.9,.4,1)" });
       anim.onfinish = function(){
