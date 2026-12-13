@@ -36,14 +36,28 @@
     user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
     overscroll-behavior:none;
   }
+  /* 背景柔光慢慢漂移，营造放松氛围 */
+  body::before{
+    content:"";position:fixed;inset:-20%;pointer-events:none;z-index:0;
+    background:
+      radial-gradient(38% 30% at 18% 12%, rgba(120,220,255,.20), transparent 70%),
+      radial-gradient(42% 34% at 85% 78%, rgba(255,150,210,.14), transparent 70%),
+      radial-gradient(30% 26% at 72% 18%, rgba(255,220,130,.12), transparent 70%);
+    animation:drift 22s ease-in-out infinite alternate;
+  }
+  @keyframes drift{
+    from{transform:translate(-2%,-1%) scale(1)}
+    to{transform:translate(2%,2%) scale(1.06)}
+  }
   .wrap{
+    position:relative;z-index:1;
     max-width:560px;margin:0 auto;
-    padding:8px 4px 8px;
-    display:flex;flex-direction:column;align-items:center;gap:9px;
+    padding:8px 2px 8px;
+    display:flex;flex-direction:column;align-items:center;gap:8px;
   }
 
   /* ---------- 顶栏 ---------- */
-  .topbar{width:min(calc(100vw - 8px),540px);display:flex;align-items:stretch;gap:8px}
+  .topbar{width:min(calc(100vw - 4px),548px);display:flex;align-items:stretch;gap:8px}
   .stat{
     flex:1;background:var(--panel);border-radius:16px;
     padding:5px 10px 6px;text-align:center;
@@ -67,13 +81,23 @@
   .icon-btn.confirm{background:#e5484d;color:#fff;width:auto;padding:0 10px}
 
   /* ---------- 棋盘 ---------- */
-  .board-wrap{position:relative;width:min(calc(100vw - 8px),540px,calc(100dvh - 252px));min-width:272px}
+  .board-wrap{position:relative;width:min(calc(100vw - 4px),548px,calc(100dvh - 262px));min-width:280px}
   .board{
     width:100%;aspect-ratio:1/1;
-    background:var(--board);border-radius:14px;padding:4px;
+    background:var(--board);border-radius:16px;padding:3px;
     display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);gap:2px;
-    box-shadow:var(--shadow), inset 0 0 0 2px rgba(120,150,230,.35);
+    box-shadow:var(--shadow), inset 0 0 0 2px rgba(120,150,230,.35), 0 0 44px rgba(90,160,255,.18);
     touch-action:none;position:relative;
+  }
+  .board-wrap.clear-pulse .board{animation:boardpulse .45s ease-out}
+  @keyframes boardpulse{
+    0%{transform:scale(1)}
+    35%{transform:scale(1.012)}
+    100%{transform:scale(1)}
+  }
+  .flash-bar{
+    position:absolute;pointer-events:none;z-index:4;border-radius:8px;
+    background:linear-gradient(90deg,transparent,rgba(255,255,255,.85),transparent);
   }
   .cell{
     border-radius:12%;
@@ -97,19 +121,34 @@
     box-shadow:inset 0 0 0 2px rgba(255,255,255,.7);
   }
   .cell.will-clear{
-    filter:brightness(1.45) saturate(1.2);
-    box-shadow:inset 0 0 0 2px #fff, 0 0 12px rgba(255,255,255,.8);
+    box-shadow:inset 0 0 0 2px #fff, 0 0 14px rgba(255,255,255,.85);
+    animation:willclear .42s ease-in-out infinite alternate;
   }
-  .cell.placed{animation:pop .22s ease-out}
-  @keyframes pop{0%{transform:scale(.6)}60%{transform:scale(1.12)}100%{transform:scale(1)}}
-  .cell.clearing{animation:clearflash .26s ease-in forwards;z-index:2}
+  @keyframes willclear{
+    from{filter:brightness(1.25) saturate(1.15)}
+    to{filter:brightness(1.75) saturate(1.35)}
+  }
+  .cell.placed{animation:land .3s cubic-bezier(.2,1.4,.4,1)}
+  @keyframes land{
+    0%{transform:scale(1.22,.78)}
+    45%{transform:scale(.94,1.1)}
+    70%{transform:scale(1.05,.97)}
+    100%{transform:scale(1,1)}
+  }
+  .cell.clearing{animation:clearflash .34s ease-in forwards;z-index:2}
   @keyframes clearflash{
-    0%{filter:brightness(1.6);transform:scale(1.08)}
-    100%{filter:brightness(2.4);transform:scale(.2);opacity:0}
+    0%{filter:brightness(1.5);transform:scale(1)}
+    35%{filter:brightness(2.1);transform:scale(1.18)}
+    100%{filter:brightness(2.6);transform:scale(.15) rotate(14deg);opacity:0}
   }
   .particle{
-    position:absolute;width:9px;height:9px;border-radius:3px;pointer-events:none;z-index:5;
-    margin:-4px 0 0 -4px;
+    position:absolute;width:11px;height:11px;border-radius:3px;pointer-events:none;z-index:5;
+    margin:-5px 0 0 -5px;
+  }
+  .particle.round{border-radius:50%}
+  .confetti{
+    position:absolute;width:9px;height:13px;border-radius:2px;pointer-events:none;z-index:7;
+    margin:-6px 0 0 -4px;
   }
   .praise{
     position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);
@@ -127,16 +166,16 @@
     100%{opacity:0;transform:translate(-50%,-72%) scale(1)}
   }
   .float-score{
-    position:absolute;font-weight:900;font-size:19px;color:#fff;pointer-events:none;z-index:6;
+    position:absolute;font-weight:900;font-size:24px;color:#fff;pointer-events:none;z-index:6;
     text-shadow:0 2px 6px rgba(0,0,0,.45);transform:translate(-50%,-50%);white-space:nowrap;
   }
 
   /* ---------- 方块托盘 ---------- */
   .tray{
-    width:min(calc(100vw - 8px),540px);display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;
+    width:min(calc(100vw - 4px),548px);display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;
   }
   .slot{
-    height:124px;border-radius:18px;
+    height:138px;border-radius:18px;
     background:var(--slot);border:2px dashed var(--slot-edge);
     display:flex;align-items:center;justify-content:center;position:relative;
   }
@@ -158,7 +197,12 @@
 
   .drag-ghost{
     position:fixed;z-index:50;display:grid;pointer-events:none;
-    filter:drop-shadow(0 14px 16px rgba(10,25,50,.45));
+    filter:drop-shadow(0 16px 18px rgba(10,25,50,.45));
+    transform:scale(1.03);transition:transform .13s ease-out, filter .13s ease-out;
+  }
+  .drag-ghost.snap{
+    transform:scale(1.09);
+    filter:drop-shadow(0 18px 22px rgba(10,25,50,.5)) brightness(1.12);
   }
   .drag-ghost .blk{border-radius:12%;position:relative}
   .drag-ghost .blk.hole{background:transparent;box-shadow:none}
@@ -204,13 +248,14 @@
   .new-record{color:#f59e0b;font-weight:900;font-size:15px;min-height:20px;margin-top:2px}
 
   @media (max-height:640px){
-    .slot{height:104px}
+    .slot{height:112px}
     .stat .value{font-size:20px}.stat.score .value{font-size:24px}
     .wrap{gap:7px;padding-top:6px}
-    .board-wrap{width:min(calc(100vw - 8px),540px,calc(100dvh - 228px))}
+    .board-wrap{width:min(calc(100vw - 4px),548px,calc(100dvh - 238px))}
   }
   @media (prefers-reduced-motion: reduce){
-    .cell.placed,.piece.spawn,.praise.show,.piece.shake{animation:none}
+    .cell.placed,.piece.spawn,.praise.show,.piece.shake,body::before,
+    .cell.will-clear,.board-wrap.clear-pulse .board{animation:none}
     .praise.show{opacity:1}
   }
 </style>
@@ -255,12 +300,12 @@
     <div class="slot" data-slot="2"></div>
   </div>
 
-  <p class="hint">拖动方块放到棋盘上，填满整行或整列即可消除，连续消除有奖励。</p>
+  <p class="hint">慢慢来，拖动方块填满整行或整列就消除，连消断一次也能保留。</p>
 </main>
 
 <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="overTitle">
   <div class="over-card">
-    <h2 id="overTitle">放不下啦</h2>
+    <h2 id="overTitle">这一局到这里啦</h2>
     <div class="final-label">本局得分</div>
     <div class="final" id="finalScore">0</div>
     <div class="new-record" id="newRecord"></div>
@@ -289,14 +334,14 @@
   ];
   // 形状库：字符串矩阵，X 为方块；w 为出现权重
   var SHAPES = [
-    {s:["X"],w:4},
-    {s:["XX"],w:8},{s:["X","X"],w:8},
+    {s:["X"],w:5},
+    {s:["XX"],w:9},{s:["X","X"],w:9},
     {s:["XXX"],w:8},{s:["X","X","X"],w:8},
-    {s:["XXXX"],w:4},{s:["X","X","X","X"],w:4},
-    {s:["XXXXX"],w:1.5},{s:["X","X","X","X","X"],w:1.5},
+    {s:["XXXX"],w:3.2},{s:["X","X","X","X"],w:3.2},
+    {s:["XXXXX"],w:0.9},{s:["X","X","X","X","X"],w:0.9},
     {s:["XX","XX"],w:12},
-    {s:["XXX","XXX"],w:3},{s:["XX","XX","XX"],w:3},
-    {s:["XXX","XXX","XXX"],w:0.6},
+    {s:["XXX","XXX"],w:2.2},{s:["XX","XX","XX"],w:2.2},
+    {s:["XXX","XXX","XXX"],w:0.35},
     {s:["XX","X."],w:6},{s:["XX",".X"],w:6},{s:[".X","XX"],w:6},{s:["X.","XX"],w:6},
     {s:["XXX","X.."],w:5},{s:["XXX","..X"],w:5},{s:["X..","XXX"],w:5},{s:["..X","XXX"],w:5},
     {s:["X.","X.","XX"],w:5},{s:[".X",".X","XX"],w:5},{s:["XX","X.","X."],w:5},{s:["XX",".X",".X"],w:5},
@@ -325,7 +370,7 @@
   var praiseEl = document.getElementById("praise");
   var overlay = document.getElementById("overlay");
 
-  var grid, pieces, score, shownScore, best = 0, combo, maxCombo, linesTotal;
+  var grid, pieces, score, shownScore, best = 0, combo, maxCombo, linesTotal, comboGrace;
   var locked = false, gameOver = false, selected = -1, kbOrigin = null;
   var cellEls = [];
 
@@ -344,12 +389,13 @@
   /* ---------- 音效 ---------- */
   // iOS 上拖方块时手指移动过，松手后不会产生 click，WebAudio 靠 click/tap
   // 解锁的那套在拖放时永远等不到解锁，所以之前非得先点一下空白处才有声音。
-  // 改用 HTMLAudio：按下开始拖的那一刻（touchstart/pointerdown）就把每个
-  // 音效元素以静音播一遍完成解锁（iOS 上 volume 只读，必须用 muted），
-  // 松手放下时直接 play() 就能响，
-  // 不需要先点空白处。音效是现场合成的 WAV，不用外部文件。
+  // 按下开始拖的那一刻（touchstart/pointerdown，手势内）就把音频解锁好：
+  // WebAudio 在手势内创建/恢复并预解码缓冲（主通道，零延迟），
+  // 同时把每个 HTMLAudio 元素以静音播一遍完成解锁作兜底
+  //（iOS 上 volume 只读，必须用 muted）。松手放下直接响，不用先点空白处。
+  // 音效是现场合成的 WAV，不用外部文件。
   var muted = false;
-  function renderWav(notes, duration){
+  function renderWavBuffer(notes, duration){
     var rate = 22050, total = Math.floor(rate * duration);
     var data = new Float32Array(total);
     notes.forEach(function(n){
@@ -374,33 +420,44 @@
       var sample = Math.max(-1, Math.min(1, data[j]));
       view.setInt16(44 + j * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
     }
-    return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+    return buf;
   }
   function makeSound(notes, duration){
-    var el = new Audio(renderWav(notes, duration));
+    var wav = renderWavBuffer(notes, duration);
+    var el = new Audio(URL.createObjectURL(new Blob([wav], { type: "audio/wav" })));
     el.preload = "auto";
     el.setAttribute("playsinline", "");
-    return { el: el, primed: false, priming: false, token: 0 };
+    return { el: el, wav: wav, buffer: null, source: null, primed: false, priming: false, token: 0 };
   }
   function clearNotes(base, count){
     var notes = [];
-    for(var i = 0; i < count; i++) notes.push([base * Math.pow(1.26, i), i * 0.055, 0.22, "triangle", 0.38]);
+    for(var i = 0; i < count; i++){
+      notes.push([base * Math.pow(1.26, i), i * 0.055, 0.3, "triangle", 0.34]);
+      notes.push([base * 2 * Math.pow(1.26, i), i * 0.055 + 0.02, 0.24, "sine", 0.1]); // 高音闪烁
+    }
+    notes.push([base / 2, 0, 0.35, "sine", 0.3]); // 低音托底
     return notes;
   }
+  // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳
+  var PLACE_FREQS = [262, 294, 330, 392, 440, 523];
+  var placeNoteIdx = 0;
   var SOUNDS = {
-    place: makeSound([[220, 0, 0.12, "triangle", 0.55], [440, 0.02, 0.09, "sine", 0.3]], 0.3),
+    place: PLACE_FREQS.map(function(f){
+      return makeSound([[f, 0, 0.34, "sine", 0.42], [f * 2, 0, 0.18, "sine", 0.12],
+                        [180, 0, 0.08, "triangle", 0.18], [1560, 0, 0.025, "sine", 0.07]], 0.42);
+    }),
     clear: [
-      makeSound(clearNotes(523, 4), 0.55),
-      makeSound(clearNotes(587, 5), 0.6),
-      makeSound(clearNotes(659, 6), 0.65),
-      makeSound(clearNotes(740, 7), 0.7)
+      makeSound(clearNotes(523, 4), 0.7),
+      makeSound(clearNotes(587, 5), 0.75),
+      makeSound(clearNotes(659, 6), 0.8),
+      makeSound(clearNotes(740, 7), 0.85)
     ],
-    bad: makeSound([[140, 0, 0.16, "sawtooth", 0.16]], 0.22),
-    spawn: makeSound([[660, 0, 0.1, "sine", 0.22], [880, 0.07, 0.12, "sine", 0.22]], 0.32),
+    bad: makeSound([[196, 0, 0.14, "sine", 0.14]], 0.2),
+    spawn: makeSound([[660, 0, 0.1, "sine", 0.16], [880, 0.07, 0.12, "sine", 0.16]], 0.32),
     over: makeSound([[392, 0, 0.35, "triangle", 0.38], [330, 0.17, 0.35, "triangle", 0.38],
                      [262, 0.34, 0.35, "triangle", 0.38], [196, 0.51, 0.5, "triangle", 0.38]], 1.1)
   };
-  var ALL_SOUNDS = [SOUNDS.place, SOUNDS.bad, SOUNDS.spawn, SOUNDS.over].concat(SOUNDS.clear);
+  var ALL_SOUNDS = [SOUNDS.bad, SOUNDS.spawn, SOUNDS.over].concat(SOUNDS.place, SOUNDS.clear);
   function primeSound(s){
     if(s.primed || s.priming) return;
     s.priming = true;
@@ -423,23 +480,69 @@
       s.el.pause(); s.el.muted = false; s.primed = true; s.priming = false;
     }
   }
-  function ensureAudio(){ ALL_SOUNDS.forEach(primeSound); }
+  // 主通道走 WebAudio：音效预先解码成缓冲，放下时 start(0) 立刻出声，
+  // 没有 HTMLAudio play() + seek 回 0 的那段延迟。
+  // 按下拿起方块那一刻（手势内）创建/恢复 AudioContext 并完成解码，
+  // 松手放下时缓冲已经就绪。WebAudio 没解锁成功时才退回 HTMLAudio 元素。
+  var actx = null, decoding = false;
+  function initWebAudio(){
+    if(actx){
+      if(actx.state !== "running"){ try{ actx.resume(); }catch(e){} }
+      return;
+    }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return;
+    try{ actx = new AC({ latencyHint: "interactive" }); }
+    catch(e){ try{ actx = new AC(); }catch(e2){ actx = null; return; } }
+    if(actx.state !== "running"){ try{ actx.resume(); }catch(e){} }
+    if(decoding) return;
+    decoding = true;
+    ALL_SOUNDS.forEach(function(s){
+      try{
+        actx.decodeAudioData(s.wav.slice(0), function(buf){ s.buffer = buf; }, function(){});
+      }catch(e){}
+    });
+  }
+  function ensureAudio(){
+    initWebAudio();
+    ALL_SOUNDS.forEach(primeSound); // HTMLAudio 兜底通道照常预解锁
+  }
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
     document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
   });
   function playSound(s){
     if(muted) return;
+    if(actx && actx.state === "running" && s.buffer){
+      try{
+        var src = actx.createBufferSource();
+        src.buffer = s.buffer;
+        src.connect(actx.destination);
+        src.start(0);
+        s.source = src;
+        return;
+      }catch(e){ /* 落到下面的兜底 */ }
+    }
     s.token++; s.priming = false; s.primed = true;
     s.el.muted = false;
-    try{ s.el.currentTime = 0; }catch(e){}
+    // 播完的元素 play() 会自动从头播，跳过 seek 少一段延迟；
+    // 只有还在播/停在中间时才需要拨回 0
+    if(!s.el.ended && s.el.currentTime > 0.03){
+      try{ s.el.currentTime = 0; }catch(e){}
+    }
     var p;
     try{ p = s.el.play(); }catch(e){ return; }
     if(p && p.catch) p.catch(function(){ s.primed = false; });
   }
   function stopAllSounds(){
-    ALL_SOUNDS.forEach(function(s){ s.token++; s.priming = false; s.el.pause(); });
+    ALL_SOUNDS.forEach(function(s){
+      s.token++; s.priming = false; s.el.pause();
+      if(s.source){ try{ s.source.stop(); }catch(e){} s.source = null; }
+    });
   }
-  function sndPlace(){ playSound(SOUNDS.place); }
+  function sndPlace(){
+    playSound(SOUNDS.place[placeNoteIdx % SOUNDS.place.length]);
+    placeNoteIdx++;
+  }
   function sndClear(lines, cmb){
     var idx = Math.min(SOUNDS.clear.length - 1, Math.max(0, (lines - 1) + (cmb >= 2 ? 1 : 0)));
     playSound(SOUNDS.clear[idx]);
@@ -503,12 +606,12 @@
     var fill = boardFill();
     var weights = SHAPES.map(function(sh){
       var w = sh.w, cells = sh.cells.length;
-      if(cells <= 2) w *= 1 + fill * 1.4;
-      else if(cells === 3) w *= 1 + fill * 0.7;
-      else if(cells >= 6) w *= Math.max(0.2, 1 - fill * 0.95);
-      else if(cells === 5) w *= Math.max(0.45, 1 - fill * 0.6);
+      if(cells <= 2) w *= 1 + fill * 1.8;
+      else if(cells === 3) w *= 1 + fill * 0.9;
+      else if(cells >= 6) w *= Math.max(0.15, 1 - fill * 1.0);
+      else if(cells === 5) w *= Math.max(0.35, 1 - fill * 0.75);
       if(!shapeFitsSomewhere(sh)) w *= 0.05;
-      else if(fill > 0.22 && shapeCanClear(sh)) w *= 2.2;
+      else if(fill > 0.18 && shapeCanClear(sh)) w *= 2.8;
       return w;
     });
     var total = weights.reduce(function(a,w){ return a + w; }, 0);
@@ -566,18 +669,26 @@
     return { shape: randomShape(), color: color, used: false };
   }
   function refillTray(){
-    // 多试几组，优先给能全部放下的一组；实在没有就给总格数最小、最能放的一组
-    var bestSet = null, bestScore = -Infinity;
+    // 多试几组，优先给能全部放下的一组；棋盘越满，越要保证有一块能直接消除解围；
+    // 实在没有就给总格数最小、最能放的一组
+    var bestSet = null, fallbackSet = null, bestScore = -Infinity, playableFallback = null;
+    var fill = boardFill();
     for(var attempt=0; attempt<40; attempt++){
       var used = [], set = [];
       for(var i=0;i<3;i++){ var p = makePiece(used); used.push(p.color); set.push(p); }
-      if(trayPlayable(set)){ bestSet = set; break; }
+      if(trayPlayable(set)){
+        if(fill < 0.45 || set.some(function(p){ return shapeCanClear(p.shape); })){
+          bestSet = set; break;
+        }
+        if(!playableFallback) playableFallback = set;
+        continue;
+      }
       var cells = set.reduce(function(a,p){ return a + p.shape.cells.length; }, 0);
       var fittable = set.filter(function(p){ return shapeFitsSomewhere(p.shape); }).length;
       var scoreSet = fittable * 100 - cells;
-      if(scoreSet > bestScore){ bestScore = scoreSet; bestSet = set; }
+      if(scoreSet > bestScore){ bestScore = scoreSet; fallbackSet = set; }
     }
-    pieces = bestSet;
+    pieces = bestSet || playableFallback || fallbackSet;
     renderTray(true);
     sndSpawn();
   }
@@ -661,8 +772,8 @@
       var p = pieces[i];
       if(!p || p.used) continue;
       var maxDim = Math.max(p.shape.wd, p.shape.h);
-      var avail = Math.max(72, Math.min(slot.clientWidth, slot.clientHeight) - 14);
-      var px = Math.min(34, Math.floor((avail - (maxDim - 1) * 2) / maxDim));
+      var avail = Math.max(76, Math.min(slot.clientWidth, slot.clientHeight) - 6);
+      var px = Math.min(44, Math.floor((avail - (maxDim - 1) * 2) / maxDim));
       var el = pieceGridEl(p, px, 2);
       el.className = "piece" + (spawn ? " spawn" : "");
       if(spawn) el.style.animationDelay = (i * 0.07) + "s";
@@ -677,7 +788,10 @@
     bestEl.textContent = best;
     linesSub.textContent = "已消 " + linesTotal + " 行";
     if(combo >= 2){
-      comboPill.textContent = "🔥 连消 ×" + combo;
+      comboPill.textContent = "连消 ×" + combo + (comboGrace ? " · 保留中" : "");
+      comboPill.classList.add("on");
+    } else if(combo === 1 && comboGrace){
+      comboPill.textContent = "连消保留中";
       comboPill.classList.add("on");
     } else comboPill.classList.remove("on");
     // 分数滚动
@@ -712,18 +826,67 @@
   function burst(r, c, color){
     var cell = cellEls[r][c], wrapRect = boardWrap.getBoundingClientRect(), rect = cell.getBoundingClientRect();
     var cx = rect.left - wrapRect.left + rect.width/2, cy = rect.top - wrapRect.top + rect.height/2;
-    for(var i=0;i<3;i++){
+    for(var i=0;i<5;i++){
       var p = document.createElement("div");
-      p.className = "particle";
+      p.className = "particle" + (i % 2 ? " round" : "");
       p.style.left = cx + "px"; p.style.top = cy + "px";
-      p.style.background = COLORS[color][0];
+      p.style.background = i === 4 ? "#ffffff" : COLORS[color][i % 3];
       boardWrap.appendChild(p);
-      var ang = Math.random()*Math.PI*2, dist = 26 + Math.random()*38;
+      var ang = Math.random()*Math.PI*2, dist = 30 + Math.random()*52;
+      var midX = Math.cos(ang)*dist*0.6, midY = Math.sin(ang)*dist*0.6 - 14;
+      p.animate([
+        { transform:"translate(0,0) rotate(0deg) scale(1)", opacity:1 },
+        { transform:"translate(" + midX + "px," + midY + "px) rotate(" + (Math.random()*180-90) + "deg) scale(1.1)", opacity:1, offset:0.45 },
+        { transform:"translate(" + Math.cos(ang)*dist + "px," + (Math.sin(ang)*dist + 40) + "px) rotate(" + (Math.random()*320-160) + "deg) scale(.5)", opacity:0 }
+      ], { duration:560 + Math.random()*260, easing:"cubic-bezier(.2,.8,.4,1)" }).onfinish = (function(el){ return function(){ el.remove(); }; })(p);
+    }
+  }
+  // 多消/全清时从棋盘中央撒彩带
+  function confetti(count){
+    var wrapRect = boardWrap.getBoundingClientRect();
+    var cx = wrapRect.width/2, cy = wrapRect.height*0.42;
+    for(var i=0;i<count;i++){
+      var p = document.createElement("div");
+      p.className = "confetti";
+      p.style.left = cx + "px"; p.style.top = cy + "px";
+      p.style.background = COLORS[i % COLORS.length][0];
+      boardWrap.appendChild(p);
+      var ang = -Math.PI/2 + (Math.random()-0.5)*1.9;
+      var dist = 90 + Math.random()*170;
+      var peakX = Math.cos(ang)*dist, peakY = Math.sin(ang)*dist;
       p.animate([
         { transform:"translate(0,0) rotate(0deg)", opacity:1 },
-        { transform:"translate(" + Math.cos(ang)*dist + "px," + (Math.sin(ang)*dist + 22) + "px) rotate(" + (Math.random()*260-130) + "deg)", opacity:0 }
-      ], { duration:480 + Math.random()*220, easing:"cubic-bezier(.2,.8,.4,1)" }).onfinish = (function(el){ return function(){ el.remove(); }; })(p);
+        { transform:"translate(" + peakX + "px," + peakY + "px) rotate(" + (Math.random()*360-180) + "deg)", opacity:1, offset:0.4 },
+        { transform:"translate(" + (peakX*1.15) + "px," + (peakY + 230 + Math.random()*90) + "px) rotate(" + (Math.random()*720-360) + "deg)", opacity:0 }
+      ], { duration:1050 + Math.random()*450, easing:"cubic-bezier(.2,.7,.4,1)" }).onfinish = (function(el){ return function(){ el.remove(); }; })(p);
     }
+  }
+  // 消除的行/列先闪一道光
+  function flashLines(rows, cols){
+    var wrapRect = boardWrap.getBoundingClientRect();
+    function bar(rect, horizontal){
+      var el = document.createElement("div");
+      el.className = "flash-bar";
+      el.style.left = (rect.left - wrapRect.left) + "px";
+      el.style.top = (rect.top - wrapRect.top) + "px";
+      el.style.width = rect.width + "px";
+      el.style.height = rect.height + "px";
+      if(!horizontal) el.style.background = "linear-gradient(180deg,transparent,rgba(255,255,255,.85),transparent)";
+      boardWrap.appendChild(el);
+      el.animate([
+        { opacity:0, transform: horizontal ? "scaleX(.4)" : "scaleY(.4)" },
+        { opacity:1, transform:"scale(1)", offset:0.35 },
+        { opacity:0, transform:"scale(1)" }
+      ], { duration:420, easing:"ease-out" }).onfinish = function(){ el.remove(); };
+    }
+    rows.forEach(function(row){
+      var a = cellEls[row][0].getBoundingClientRect(), b = cellEls[row][N-1].getBoundingClientRect();
+      bar({ left:a.left, top:a.top, width:b.right-a.left, height:a.height }, true);
+    });
+    cols.forEach(function(col){
+      var a = cellEls[0][col].getBoundingClientRect(), b = cellEls[N-1][col].getBoundingClientRect();
+      bar({ left:a.left, top:a.top, width:a.width, height:b.bottom-a.top }, false);
+    });
   }
 
   /* ---------- 预览 ---------- */
@@ -797,13 +960,16 @@
 
     if(lineCount === 0){
       buzz(25); // 放下震动
-      combo = 0;
+      // 连消宽容一次：断一次不立刻清零，下一次消除还能接上
+      if(combo > 0 && !comboGrace) comboGrace = true;
+      else { combo = 0; comboGrace = false; }
       updateStats();
       setTimeout(finish, 60);
       return true;
     }
 
     combo++;
+    comboGrace = false;
     if(combo > maxCombo) maxCombo = combo;
     linesTotal += lineCount;
     var clearSet = {};
@@ -812,29 +978,54 @@
     var clearCells = Object.keys(clearSet).map(function(k){
       var p = k.split(","); return [+p[0], +p[1]];
     });
+    // 消除后棋盘全空 = 全清，额外奖励
+    var remaining = 0;
+    for(rr=0;rr<N;rr++) for(cc=0;cc<N;cc++)
+      if(grid[rr][cc] !== null && !clearSet[rr+","+cc]) remaining++;
+    var fullClear = remaining === 0;
     var gained = clearCells.length * 10
       + (lineCount - 1) * 50
-      + (combo - 1) * 30;
+      + (combo - 1) * 30
+      + (fullClear ? 100 : 0);
     score += gained;
     sndClear(lineCount, combo);
-    buzz(lineCount >= 2 ? [35,45,75] : [30,40,55]); // 放下 + 消除震动
+    placeNoteIdx += 2; // 消除后音阶往上跳，更有成就感
+    buzz(lineCount >= 2 || fullClear ? [35,45,75] : [30,40,55]); // 放下 + 消除震动
 
-    var names = ["","消除!","双消!","三消!","四消!","五消!"];
+    var singleWords = ["爽!","漂亮!","解压!","消除!"];
+    var names = ["",singleWords[Math.floor(Math.random()*singleWords.length)],"双消!","三消!","四消!","五消!"];
     var praise = combo >= 2 ? ("连消 ×" + combo + "!") : (names[lineCount] || (lineCount + "消!"));
     if(lineCount >= 2 && combo >= 2) praise = names[lineCount] + " 连消 ×" + combo + "!";
+    if(fullClear) praise = "全清啦!";
     showPraise(praise, "+" + gained);
     floatScore(placed[0][0], placed[0][1], "+" + gained);
+    flashLines(fullRows, fullCols);
+    boardWrap.classList.remove("clear-pulse");
+    void boardWrap.offsetWidth;
+    boardWrap.classList.add("clear-pulse");
+    if(fullClear) confetti(46);
+    else if(lineCount >= 2 || combo >= 3) confetti(26);
 
+    // 从刚放下的方块向外波浪式逐格爆开
     clearCells.forEach(function(rc){
-      cellEls[rc[0]][rc[1]].classList.add("clearing");
-      burst(rc[0], rc[1], grid[rc[0]][rc[1]]);
+      var dist = Math.min.apply(null, placed.map(function(p){
+        return Math.abs(p[0]-rc[0]) + Math.abs(p[1]-rc[1]);
+      }));
+      var delay = Math.min(dist * 34, 200);
+      var el = cellEls[rc[0]][rc[1]], color = grid[rc[0]][rc[1]];
+      el.style.animationDelay = delay + "ms";
+      el.classList.add("clearing");
+      setTimeout(function(){ burst(rc[0], rc[1], color); }, delay);
     });
     updateStats();
     setTimeout(function(){
-      clearCells.forEach(function(rc){ grid[rc[0]][rc[1]] = null; });
+      clearCells.forEach(function(rc){
+        grid[rc[0]][rc[1]] = null;
+        cellEls[rc[0]][rc[1]].style.animationDelay = "";
+      });
       renderBoard(null);
       finish();
-    }, 270);
+    }, 520);
     return true;
   }
 
@@ -922,6 +1113,7 @@
       if(Date.now() - drag.downAt > 160) buzz(10);
     }
     drag.ghost.classList.toggle("invalid", !!origin && !drag.valid);
+    drag.ghost.classList.toggle("snap", drag.valid);
   }
   function onDragMove(e){
     if(!drag || e.pointerId !== drag.pointerId) return;
@@ -938,21 +1130,34 @@
     window.removeEventListener("pointerup", onDragUp);
     window.removeEventListener("pointercancel", onDragUp);
     var d = drag; drag = null;
-    d.ghost.remove();
     clearPreview();
     if(!d.moved){
+      d.ghost.remove();
       // 轻点：选中/取消选中，之后点棋盘放置
       selected = d.wasSelected ? -1 : d.index;
       kbOrigin = null;
       renderTray(false);
     } else if(d.valid && d.origin){
+      d.ghost.remove();
       placePiece(d.index, d.origin.r, d.origin.c);
     } else {
+      // 放不下不惩罚：方块轻轻飞回托盘
       sndBad();
-      buzz(20);
-      renderTray(false);
-      var el = trayEl.children[d.index].querySelector(".piece");
-      if(el){ el.classList.add("shake"); setTimeout(function(){ el.classList.remove("shake"); }, 320); }
+      var target = d.srcEl.getBoundingClientRect();
+      var dx = target.left - d.ghostLeft, dy = target.top - d.ghostTop;
+      var sx = target.width / d.ghostW, sy = target.height / d.ghostH;
+      d.ghost.classList.remove("snap","invalid");
+      d.ghost.style.transformOrigin = "0 0";
+      locked = true;
+      var anim = d.ghost.animate([
+        { transform:"translate(0,0) scale(1.03)", opacity:1 },
+        { transform:"translate(" + dx + "px," + dy + "px) scale(" + sx + "," + sy + ")", opacity:.9 }
+      ], { duration:280, easing:"cubic-bezier(.3,.9,.4,1)" });
+      anim.onfinish = function(){
+        d.ghost.remove();
+        locked = false;
+        renderTray(false);
+      };
     }
   }
   function renderTraySelection(){
@@ -1081,6 +1286,7 @@
     grid = [];
     for(var r=0;r<N;r++){ grid.push([]); for(var c=0;c<N;c++) grid[r].push(null); }
     score = 0; shownScore = 0; combo = 0; maxCombo = 0; linesTotal = 0;
+    comboGrace = false; placeNoteIdx = 0;
     locked = false; gameOver = false; selected = -1; kbOrigin = null;
     overlay.classList.remove("on");
     clearPreview();
