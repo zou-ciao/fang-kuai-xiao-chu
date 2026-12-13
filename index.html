@@ -444,9 +444,10 @@
   // iOS 上拖方块时手指移动过，松手后不会产生 click，WebAudio 靠 click/tap
   // 解锁的那套在拖放时永远等不到解锁，所以之前非得先点一下空白处才有声音。
   // 按下开始拖的那一刻（touchstart/pointerdown，手势内）就把音频解锁好：
-  // WebAudio 在手势内创建/恢复并预解码缓冲（主通道，零延迟），
-  // 同时把每个 HTMLAudio 元素以静音播一遍完成解锁作兜底
-  //（iOS 上 volume 只读，必须用 muted）。松手放下直接响，不用先点空白处。
+  // WebAudio 在手势内创建/恢复并预解码缓冲，松手放下直接响，不用先点空白处。
+  // 只走 WebAudio，不用 HTMLAudio 元素：iOS 上播 <audio> 会把系统切到
+  // 播放模式，绕过静音开关、音量被放大，切到别的 App 还停在这个模式。
+  // WebAudio 跟随静音开关：开静音时游戏没声音，不开时正常音量。
   // 音效是现场合成的 WAV，不用外部文件。
   var muted = false;
   function renderWavBuffer(notes, duration){
@@ -477,11 +478,7 @@
     return buf;
   }
   function makeSound(notes, duration){
-    var wav = renderWavBuffer(notes, duration);
-    var el = new Audio(URL.createObjectURL(new Blob([wav], { type: "audio/wav" })));
-    el.preload = "auto";
-    el.setAttribute("playsinline", "");
-    return { el: el, wav: wav, buffer: null, source: null, primed: false, priming: false, token: 0 };
+    return { wav: renderWavBuffer(notes, duration), buffer: null, source: null };
   }
   function clearNotes(base, count){
     var notes = [];
@@ -513,32 +510,9 @@
                      [262, 0.34, 0.35, "triangle", 0.38], [196, 0.51, 0.5, "triangle", 0.38]], 1.1)
   };
   var ALL_SOUNDS = [SOUNDS.bad, SOUNDS.spawn, SOUNDS.over, SOUNDS.almost].concat(SOUNDS.place, SOUNDS.clear);
-  function primeSound(s){
-    if(s.primed || s.priming) return;
-    s.priming = true;
-    var token = ++s.token;
-    s.el.muted = true;
-    var p;
-    try{ p = s.el.play(); }catch(e){ s.priming = false; s.el.muted = false; return; }
-    if(p && p.then){
-      p.then(function(){
-        if(s.token !== token) return; // 期间已经真播了，别暂停它
-        s.el.pause();
-        try{ s.el.currentTime = 0; }catch(e){}
-        s.el.muted = false;
-        s.primed = true; s.priming = false;
-      }).catch(function(){
-        if(s.token !== token) return;
-        s.el.muted = false; s.priming = false;
-      });
-    } else {
-      s.el.pause(); s.el.muted = false; s.primed = true; s.priming = false;
-    }
-  }
-  // 主通道走 WebAudio：音效预先解码成缓冲，放下时 start(0) 立刻出声，
-  // 没有 HTMLAudio play() + seek 回 0 的那段延迟。
+  // 音效预先解码成 WebAudio 缓冲，放下时 start(0) 立刻出声，没有延迟。
   // 按下拿起方块那一刻（手势内）创建/恢复 AudioContext 并完成解码，
-  // 松手放下时缓冲已经就绪。WebAudio 没解锁成功时才退回 HTMLAudio 元素。
+  // 松手放下时缓冲已经就绪。
   var actx = null, decoding = false, audioStale = false;
   function decodeAllSounds(){
     if(!actx || decoding) return;
@@ -590,15 +564,11 @@
     decodeAllSounds();
   }
   // 切后台的坑：iOS 会挂起/打断 AudioContext，回来后它有时 state 显示
-  // running 却不出声，HTMLAudio 的解锁也可能被系统收回，光 resume() 救不回来。
+  // running 却不出声，光 resume() 救不回来。
   // 所以一进后台就把整条音频通道标记为失效，下一次手指按下（手势内）
-  // 直接重建一个全新的 AudioContext 并重新解锁全部音效，和首次打开走同一条路。
+  // 直接重建一个全新的 AudioContext 并重新解码全部音效，和首次打开走同一条路。
   function markAudioStale(){
     audioStale = true;
-    ALL_SOUNDS.forEach(function(s){
-      s.token++; s.primed = false; s.priming = false;
-      try{ s.el.pause(); }catch(e){}
-    });
   }
   function ensureAudio(){
     if(audioStale){
@@ -611,7 +581,6 @@
       }
     }
     initWebAudio();
-    ALL_SOUNDS.forEach(primeSound); // HTMLAudio 兜底通道照常预解锁
   }
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
     document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
@@ -637,31 +606,17 @@
     if(muted) return;
     if(actx && actx.state === "running" && s.buffer && playViaWebAudio(s)) return;
     // 通道还没恢复好（刚从后台回来、缓冲还在解码等）：踢一脚恢复，
-    // 同时用 HTMLAudio 兜底出声；兜底也失败就在恢复后 900ms 内补播一次，
-    // 不让这一下落得没声音。
+    // 900ms 内等它就绪了补播一次，不让这一下落得没声音。
     if(actx) resumeAudio();
     var startedAt = Date.now();
-    s.token++; s.priming = false; s.primed = true;
-    s.el.muted = false;
-    // 播完的元素 play() 会自动从头播，跳过 seek 少一段延迟；
-    // 只有还在播/停在中间时才需要拨回 0
-    if(!s.el.ended && s.el.currentTime > 0.03){
-      try{ s.el.currentTime = 0; }catch(e){}
-    }
-    var p;
-    try{ p = s.el.play(); }catch(e){ p = null; }
-    if(p && p.catch) p.catch(function(){
-      s.primed = false;
-      (function retry(){
-        if(muted || Date.now() - startedAt > 900) return;
-        if(actx && actx.state === "running" && s.buffer){ playViaWebAudio(s); return; }
-        setTimeout(retry, 120);
-      })();
-    });
+    (function retry(){
+      if(muted || Date.now() - startedAt > 900) return;
+      if(actx && actx.state === "running" && s.buffer && playViaWebAudio(s)) return;
+      setTimeout(retry, 120);
+    })();
   }
   function stopAllSounds(){
     ALL_SOUNDS.forEach(function(s){
-      s.token++; s.priming = false; s.el.pause();
       if(s.source){ try{ s.source.stop(); }catch(e){} s.source = null; }
     });
   }
