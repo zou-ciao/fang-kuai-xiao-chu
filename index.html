@@ -441,19 +441,30 @@
   }
 
   /* ---------- 音效 ---------- */
-  // 只走 WebAudio 现场合成，不用 HTMLAudio 元素：iOS 上播 <audio> 会把系统
-  // 切到播放模式，绕过静音开关、音量被放大，切到别的 App 还停在这个模式。
-  // WebAudio 跟随静音开关：开静音时游戏没声音，关掉静音正常音量。
+  // 只走 WebAudio 现场合成，不用 HTMLAudio 元素，并把音频会话明确设为
+  // ambient（环境音）：跟随静音开关、和别的 App 混音、绝不切到播放
+  // 模式——所以切抖音或任何软件音量都不会被放大。代价是开静音时没
+  // 声音，关掉静音就是正常音量。
   //
-  // 之前关了静音也响不了，是因为旧版要先把十几个音效逐个 decodeAudioData
-  // 解码、切后台还把整个 AudioContext 关掉重建——iPhone 上解码回调经常
-  // 不回来、重建的通道又起不来，声音就一直没了。现在改成振荡器直接
-  // 合成：不用解码，按下拿起方块那一刻（手势内）把通道解锁好，松手
-  // 放下立刻响；通道全程只建一个，切后台回来在下一次按下时 resume
-  // 恢复，绝不关闭重建。环境音模式本身偏小声，所以主音量拉满并加
-  // 压缩器兜底，多音叠加也不破音。
+  // 上一版关了静音也听不见，元凶是主通道上那个压缩器：阈值 -18dB、
+  // 压缩比 8:1，正常音量的音效会被压掉十几分贝（只剩约六分之一），
+  // 再叠上环境音模式本身偏小声，手机上等于没声音。现在去掉压缩器，
+  // 主音量拉满，音效本身也调大调亮，正常音量下清楚可闻。
+  //
+  // 通道在手指按下（手势内）时建好并解锁，拿起方块立刻有提示音，
+  // 松手放下直接响，不用解码、没有延迟。切后台回来通道可能被系统
+  // 打断（interrupted），那种状态 resume 往往救不回来，所以在下一次
+  // 手指按下时直接关掉重建一个新通道——重建发生在手势内，iOS 认。
   var muted = false;
   var actx = null, masterGain = null, activeNodes = [], pendingWhileSuspended = false;
+  var audioSessionSet = false;
+  function setAmbientSession(){
+    if(audioSessionSet) return;
+    audioSessionSet = true;
+    try{
+      if(navigator.audioSession) navigator.audioSession.type = "ambient";
+    }catch(e){}
+  }
   function kickAudio(){
     // 在手势里往通道里送一个无声采样，iOS 才算真正把输出打开
     if(!actx) return;
@@ -472,28 +483,32 @@
       if(p && p.catch) p.catch(function(){});
     }catch(e){}
   }
-  function ensureAudio(){
-    if(!actx){
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if(!AC) return;
-      try{ actx = new AC({ latencyHint: "interactive" }); }
-      catch(e){ try{ actx = new AC(); }catch(e2){ actx = null; return; } }
-      try{
-        masterGain = actx.createGain();
-        masterGain.gain.value = 0.95;
-        var comp = actx.createDynamicsCompressor();
-        comp.threshold.value = -18;
-        comp.knee.value = 24;
-        comp.ratio.value = 8;
-        masterGain.connect(comp);
-        comp.connect(actx.destination);
-      }catch(e){
-        masterGain = null;
-      }
-      actx.onstatechange = function(){
-        if(actx && actx.state === "running") pendingWhileSuspended = false;
-      };
+  function buildAudio(){
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return false;
+    try{ actx = new AC({ latencyHint: "interactive" }); }
+    catch(e){ try{ actx = new AC(); }catch(e2){ actx = null; return false; } }
+    try{
+      masterGain = actx.createGain();
+      masterGain.gain.value = 1;
+      masterGain.connect(actx.destination);
+    }catch(e){
+      masterGain = null;
     }
+    pendingWhileSuspended = false;
+    actx.onstatechange = function(){
+      if(actx && actx.state === "running") pendingWhileSuspended = false;
+    };
+    return true;
+  }
+  function ensureAudio(){
+    setAmbientSession();
+    // 被系统打断的通道救不回来，在手势内关掉重建
+    if(actx && actx.state === "interrupted"){
+      try{ actx.close(); }catch(e){}
+      actx = null; masterGain = null; activeNodes = [];
+    }
+    if(!actx && !buildAudio()) return;
     if(actx.state !== "running"){ resumeAudio(); kickAudio(); }
   }
   // 按下、松手、点击都尝试解锁：iOS 有时只认松手/点击那一下，
@@ -502,7 +517,7 @@
     document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
   });
   // 切后台回来先试着恢复；恢复不了也没关系，下一次手指按下时
-  // ensureAudio 会在手势内再恢复，通道本身不重建。
+  // ensureAudio 会在手势内恢复，被打断的通道则直接重建。
   document.addEventListener("visibilitychange", function(){
     if(!document.hidden) resumeAudio();
   });
@@ -547,35 +562,42 @@
     });
     activeNodes = [];
   }
-  // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳
+  // 拿起方块的轻响：既是手感反馈，也让通道在按下那一刻就真正发声解锁，
+  // 后面松手放下的声音不会被 iOS 拦下
+  function sndPickup(){
+    playNotes([[523, 0, 0.1, "triangle", 0.34], [1046, 0, 0.06, "sine", 0.14]]);
+  }
+  // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳。
+  // 环境音模式偏小声，音量给足、加泛音变亮，手机小喇叭也听得清；
+  // 各音峰值相加不超过 1，不用压缩器也不会破音。
   var PLACE_FREQS = [262, 294, 330, 392, 440, 523];
   var placeNoteIdx = 0;
   function sndPlace(){
     var f = PLACE_FREQS[placeNoteIdx % PLACE_FREQS.length];
     placeNoteIdx++;
-    playNotes([[f, 0, 0.34, "sine", 0.55], [f * 2, 0, 0.18, "sine", 0.16],
-               [180, 0, 0.08, "triangle", 0.22], [1560, 0, 0.025, "sine", 0.09]]);
+    playNotes([[f, 0, 0.36, "triangle", 0.52], [f * 2, 0, 0.2, "sine", 0.2],
+               [f * 3, 0, 0.1, "sine", 0.07], [180, 0, 0.08, "triangle", 0.16]]);
   }
   function sndClear(lines, cmb){
     var idx = Math.min(3, Math.max(0, (lines - 1) + (cmb >= 2 ? 1 : 0)));
     var base = [523, 587, 659, 740][idx], count = 4 + idx, notes = [];
     for(var i = 0; i < count; i++){
-      notes.push([base * Math.pow(1.26, i), i * 0.055, 0.3, "triangle", 0.42]);
-      notes.push([base * 2 * Math.pow(1.26, i), i * 0.055 + 0.02, 0.24, "sine", 0.13]); // 高音闪烁
+      notes.push([base * Math.pow(1.26, i), i * 0.055, 0.32, "triangle", 0.46]);
+      notes.push([base * 2 * Math.pow(1.26, i), i * 0.055 + 0.02, 0.26, "sine", 0.17]); // 高音闪烁
     }
-    notes.push([base / 2, 0, 0.35, "sine", 0.38]); // 低音托底
+    notes.push([base / 2, 0, 0.38, "triangle", 0.34]); // 低音托底
     playNotes(notes);
   }
-  function sndBad(){ playNotes([[196, 0, 0.14, "sine", 0.18]]); }
+  function sndBad(){ playNotes([[196, 0, 0.16, "triangle", 0.3]]); }
   function sndOver(){
-    playNotes([[392, 0, 0.35, "triangle", 0.45], [330, 0.17, 0.35, "triangle", 0.45],
-               [262, 0.34, 0.35, "triangle", 0.45], [196, 0.51, 0.5, "triangle", 0.45]]);
+    playNotes([[392, 0, 0.38, "triangle", 0.52], [330, 0.17, 0.38, "triangle", 0.52],
+               [262, 0.34, 0.38, "triangle", 0.52], [196, 0.51, 0.55, "triangle", 0.52]]);
   }
   function sndSpawn(){
-    playNotes([[660, 0, 0.1, "sine", 0.2], [880, 0.07, 0.12, "sine", 0.2]]);
+    playNotes([[660, 0, 0.12, "triangle", 0.34], [880, 0.07, 0.15, "triangle", 0.34]]);
   }
   function sndAlmost(){
-    playNotes([[1175, 0, 0.22, "sine", 0.13], [1568, 0.06, 0.28, "sine", 0.1]]);
+    playNotes([[1175, 0, 0.24, "sine", 0.22], [1568, 0.06, 0.3, "sine", 0.18]]);
   }
 
   /* ---------- 震动 ---------- */
@@ -1166,8 +1188,9 @@
     if(e.pointerType === "mouse" && e.button !== 0) return;
     if(locked || gameOver || pieces[index].used) return;
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
-    // 按下这一刻 ensureAudio() 已把音频通道解锁，松手放下直接响。
+    // 按下这一刻解锁音频通道并立刻出声，松手放下直接响。
     ensureAudio();
+    sndPickup();
     buzz(12); // 拿起震动
     var piece = pieces[index];
     var m = boardMetrics();
