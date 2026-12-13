@@ -441,93 +441,21 @@
   }
 
   /* ---------- 音效 ---------- */
-  // iOS 上拖方块时手指移动过，松手后不会产生 click，WebAudio 靠 click/tap
-  // 解锁的那套在拖放时永远等不到解锁，所以之前非得先点一下空白处才有声音。
-  // 按下开始拖的那一刻（touchstart/pointerdown，手势内）就把音频解锁好：
-  // WebAudio 在手势内创建/恢复并预解码缓冲，松手放下直接响，不用先点空白处。
-  // 只走 WebAudio，不用 HTMLAudio 元素：iOS 上播 <audio> 会把系统切到
-  // 播放模式，绕过静音开关、音量被放大，切到别的 App 还停在这个模式。
-  // WebAudio 跟随静音开关：开静音时游戏没声音，不开时正常音量。
-  // 音效是现场合成的 WAV，不用外部文件。
+  // 只走 WebAudio 现场合成，不用 HTMLAudio 元素：iOS 上播 <audio> 会把系统
+  // 切到播放模式，绕过静音开关、音量被放大，切到别的 App 还停在这个模式。
+  // WebAudio 跟随静音开关：开静音时游戏没声音，关掉静音正常音量。
+  //
+  // 之前关了静音也响不了，是因为旧版要先把十几个音效逐个 decodeAudioData
+  // 解码、切后台还把整个 AudioContext 关掉重建——iPhone 上解码回调经常
+  // 不回来、重建的通道又起不来，声音就一直没了。现在改成振荡器直接
+  // 合成：不用解码，按下拿起方块那一刻（手势内）把通道解锁好，松手
+  // 放下立刻响；通道全程只建一个，切后台回来在下一次按下时 resume
+  // 恢复，绝不关闭重建。环境音模式本身偏小声，所以主音量拉满并加
+  // 压缩器兜底，多音叠加也不破音。
   var muted = false;
-  function renderWavBuffer(notes, duration){
-    var rate = 22050, total = Math.floor(rate * duration);
-    var data = new Float32Array(total);
-    notes.forEach(function(n){
-      var freq = n[0], start = n[1], dur = n[2], type = n[3] || "sine", gain = n[4] || 0.3;
-      var s0 = Math.floor(start * rate), s1 = Math.min(total, Math.floor((start + dur) * rate));
-      for(var i = s0; i < s1; i++){
-        var t = (i - s0) / rate, phase = freq * t, v;
-        if(type === "triangle") v = (2 / Math.PI) * Math.asin(Math.sin(2 * Math.PI * phase));
-        else if(type === "sawtooth") v = 2 * (phase - Math.floor(phase + 0.5));
-        else v = Math.sin(2 * Math.PI * phase);
-        data[i] += v * gain * Math.pow(0.0001 / gain, t / dur);
-      }
-    });
-    var buf = new ArrayBuffer(44 + total * 2), view = new DataView(buf);
-    function wstr(off, s){ for(var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
-    wstr(0, "RIFF"); view.setUint32(4, 36 + total * 2, true); wstr(8, "WAVE");
-    wstr(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true); view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
-    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-    wstr(36, "data"); view.setUint32(40, total * 2, true);
-    for(var j = 0; j < total; j++){
-      var sample = Math.max(-1, Math.min(1, data[j]));
-      view.setInt16(44 + j * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
-    }
-    return buf;
-  }
-  function makeSound(notes, duration){
-    return { wav: renderWavBuffer(notes, duration), buffer: null, source: null };
-  }
-  function clearNotes(base, count){
-    var notes = [];
-    for(var i = 0; i < count; i++){
-      notes.push([base * Math.pow(1.26, i), i * 0.055, 0.3, "triangle", 0.34]);
-      notes.push([base * 2 * Math.pow(1.26, i), i * 0.055 + 0.02, 0.24, "sine", 0.1]); // 高音闪烁
-    }
-    notes.push([base / 2, 0, 0.35, "sine", 0.3]); // 低音托底
-    return notes;
-  }
-  // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳
-  var PLACE_FREQS = [262, 294, 330, 392, 440, 523];
-  var placeNoteIdx = 0;
-  var SOUNDS = {
-    place: PLACE_FREQS.map(function(f){
-      return makeSound([[f, 0, 0.34, "sine", 0.42], [f * 2, 0, 0.18, "sine", 0.12],
-                        [180, 0, 0.08, "triangle", 0.18], [1560, 0, 0.025, "sine", 0.07]], 0.42);
-    }),
-    clear: [
-      makeSound(clearNotes(523, 4), 0.7),
-      makeSound(clearNotes(587, 5), 0.75),
-      makeSound(clearNotes(659, 6), 0.8),
-      makeSound(clearNotes(740, 7), 0.85)
-    ],
-    bad: makeSound([[196, 0, 0.14, "sine", 0.14]], 0.2),
-    almost: makeSound([[1175, 0, 0.22, "sine", 0.1], [1568, 0.06, 0.28, "sine", 0.08]], 0.45),
-    spawn: makeSound([[660, 0, 0.1, "sine", 0.16], [880, 0.07, 0.12, "sine", 0.16]], 0.32),
-    over: makeSound([[392, 0, 0.35, "triangle", 0.38], [330, 0.17, 0.35, "triangle", 0.38],
-                     [262, 0.34, 0.35, "triangle", 0.38], [196, 0.51, 0.5, "triangle", 0.38]], 1.1)
-  };
-  var ALL_SOUNDS = [SOUNDS.bad, SOUNDS.spawn, SOUNDS.over, SOUNDS.almost].concat(SOUNDS.place, SOUNDS.clear);
-  // 音效预先解码成 WebAudio 缓冲，放下时 start(0) 立刻出声，没有延迟。
-  // 按下拿起方块那一刻（手势内）创建/恢复 AudioContext 并完成解码，
-  // 松手放下时缓冲已经就绪。
-  var actx = null, decoding = false, audioStale = false;
-  function decodeAllSounds(){
-    if(!actx || decoding) return;
-    decoding = true;
-    var ctx = actx;
-    ALL_SOUNDS.forEach(function(s){
-      try{
-        ctx.decodeAudioData(s.wav.slice(0), function(buf){
-          if(actx === ctx) s.buffer = buf; // 通道已重建时，旧解码结果不要串进来
-        }, function(){});
-      }catch(e){}
-    });
-  }
-  // 在手势里往通道里送一个无声采样，iOS 才算真正把输出打开
+  var actx = null, masterGain = null, activeNodes = [], pendingWhileSuspended = false;
   function kickAudio(){
+    // 在手势里往通道里送一个无声采样，iOS 才算真正把输出打开
     if(!actx) return;
     try{
       var src = actx.createBufferSource();
@@ -538,100 +466,117 @@
     }catch(e){}
   }
   function resumeAudio(){
-    if(!actx) return null;
-    if(actx.state === "running") return Promise.resolve();
-    var p = null;
-    try{ p = actx.resume(); }catch(e){}
-    if(p && p.catch) p.catch(function(){});
-    return p;
-  }
-  function initWebAudio(){
-    if(actx){
-      if(actx.state !== "running"){ resumeAudio(); kickAudio(); }
-      return;
-    }
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if(!AC) return;
-    try{ actx = new AC({ latencyHint: "interactive" }); }
-    catch(e){ try{ actx = new AC(); }catch(e2){ actx = null; return; } }
-    var ctx = actx;
-    ctx.onstatechange = function(){
-      // 来电、切后台等会把通道打断（iOS 的 interrupted），标记待重建
-      if(actx === ctx && (ctx.state === "interrupted" || ctx.state === "closed")) markAudioStale();
-    };
-    resumeAudio();
-    kickAudio();
-    decodeAllSounds();
-  }
-  // 切后台的坑：iOS 会挂起/打断 AudioContext，回来后它有时 state 显示
-  // running 却不出声，光 resume() 救不回来。
-  // 所以一进后台就把整条音频通道标记为失效，下一次手指按下（手势内）
-  // 直接重建一个全新的 AudioContext 并重新解码全部音效，和首次打开走同一条路。
-  function markAudioStale(){
-    audioStale = true;
+    if(!actx || actx.state === "running") return;
+    try{
+      var p = actx.resume();
+      if(p && p.catch) p.catch(function(){});
+    }catch(e){}
   }
   function ensureAudio(){
-    if(audioStale){
-      audioStale = false;
-      if(actx){
-        var old = actx; actx = null; decoding = false;
-        ALL_SOUNDS.forEach(function(s){ s.buffer = null; s.source = null; });
-        try{ old.onstatechange = null; }catch(e){}
-        try{ var cp = old.close(); if(cp && cp.catch) cp.catch(function(){}); }catch(e){}
+    if(!actx){
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if(!AC) return;
+      try{ actx = new AC({ latencyHint: "interactive" }); }
+      catch(e){ try{ actx = new AC(); }catch(e2){ actx = null; return; } }
+      try{
+        masterGain = actx.createGain();
+        masterGain.gain.value = 0.95;
+        var comp = actx.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.knee.value = 24;
+        comp.ratio.value = 8;
+        masterGain.connect(comp);
+        comp.connect(actx.destination);
+      }catch(e){
+        masterGain = null;
       }
+      actx.onstatechange = function(){
+        if(actx && actx.state === "running") pendingWhileSuspended = false;
+      };
     }
-    initWebAudio();
+    if(actx.state !== "running"){ resumeAudio(); kickAudio(); }
   }
+  // 按下、松手、点击都尝试解锁：iOS 有时只认松手/点击那一下，
+  // 拖放时松手不会产生 click，所以 pointerup/touchend 也要挂。
   ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
     document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
   });
+  // 切后台回来先试着恢复；恢复不了也没关系，下一次手指按下时
+  // ensureAudio 会在手势内再恢复，通道本身不重建。
   document.addEventListener("visibilitychange", function(){
-    if(document.hidden) markAudioStale();
-    else if(actx) resumeAudio(); // 先试着恢复；audioStale 保持，下次按下时重建兜底
+    if(!document.hidden) resumeAudio();
   });
-  window.addEventListener("pagehide", markAudioStale);
-  window.addEventListener("pageshow", function(e){ if(e.persisted) markAudioStale(); });
-  window.addEventListener("blur", markAudioStale);
-  function playViaWebAudio(s){
-    try{
-      var src = actx.createBufferSource();
-      src.buffer = s.buffer;
-      src.connect(actx.destination);
-      src.start(0);
-      s.source = src;
-      return true;
-    }catch(e){ return false; }
-  }
-  function playSound(s){
-    if(muted) return;
-    if(actx && actx.state === "running" && s.buffer && playViaWebAudio(s)) return;
-    // 通道还没恢复好（刚从后台回来、缓冲还在解码等）：踢一脚恢复，
-    // 900ms 内等它就绪了补播一次，不让这一下落得没声音。
-    if(actx) resumeAudio();
-    var startedAt = Date.now();
-    (function retry(){
-      if(muted || Date.now() - startedAt > 900) return;
-      if(actx && actx.state === "running" && s.buffer && playViaWebAudio(s)) return;
-      setTimeout(retry, 120);
-    })();
-  }
-  function stopAllSounds(){
-    ALL_SOUNDS.forEach(function(s){
-      if(s.source){ try{ s.source.stop(); }catch(e){} s.source = null; }
+  window.addEventListener("pageshow", resumeAudio);
+  window.addEventListener("focus", resumeAudio);
+  // notes: [频率, 延迟秒, 时长秒, 波形, 音量]
+  function playNotes(notes){
+    if(muted || !actx) return; // 通道还没建（没摸过屏幕）就不硬建，免得攒一堆声音
+    if(actx.state !== "running"){
+      resumeAudio();
+      // 通道挂起时 currentTime 是冻住的，排进去的音会在恢复瞬间响起；
+      // 只排一份，免得攒多次解锁时叠在一起爆响。
+      if(pendingWhileSuspended) return;
+      pendingWhileSuspended = true;
+    }
+    var t0 = actx.currentTime;
+    var dest = masterGain || actx.destination;
+    notes.forEach(function(n){
+      try{
+        var osc = actx.createOscillator();
+        var g = actx.createGain();
+        osc.type = n[3] || "sine";
+        osc.frequency.value = n[0];
+        var start = t0 + n[1], dur = n[2], vol = n[4] || 0.3;
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.exponentialRampToValueAtTime(vol, start + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        osc.connect(g); g.connect(dest);
+        osc.start(start);
+        osc.stop(start + dur + 0.05);
+        activeNodes.push(osc);
+        osc.onended = function(){
+          var i = activeNodes.indexOf(osc);
+          if(i >= 0) activeNodes.splice(i, 1);
+        };
+      }catch(e){}
     });
   }
+  function stopAllSounds(){
+    activeNodes.slice().forEach(function(osc){
+      try{ osc.stop(); }catch(e){}
+    });
+    activeNodes = [];
+  }
+  // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳
+  var PLACE_FREQS = [262, 294, 330, 392, 440, 523];
+  var placeNoteIdx = 0;
   function sndPlace(){
-    playSound(SOUNDS.place[placeNoteIdx % SOUNDS.place.length]);
+    var f = PLACE_FREQS[placeNoteIdx % PLACE_FREQS.length];
     placeNoteIdx++;
+    playNotes([[f, 0, 0.34, "sine", 0.55], [f * 2, 0, 0.18, "sine", 0.16],
+               [180, 0, 0.08, "triangle", 0.22], [1560, 0, 0.025, "sine", 0.09]]);
   }
   function sndClear(lines, cmb){
-    var idx = Math.min(SOUNDS.clear.length - 1, Math.max(0, (lines - 1) + (cmb >= 2 ? 1 : 0)));
-    playSound(SOUNDS.clear[idx]);
+    var idx = Math.min(3, Math.max(0, (lines - 1) + (cmb >= 2 ? 1 : 0)));
+    var base = [523, 587, 659, 740][idx], count = 4 + idx, notes = [];
+    for(var i = 0; i < count; i++){
+      notes.push([base * Math.pow(1.26, i), i * 0.055, 0.3, "triangle", 0.42]);
+      notes.push([base * 2 * Math.pow(1.26, i), i * 0.055 + 0.02, 0.24, "sine", 0.13]); // 高音闪烁
+    }
+    notes.push([base / 2, 0, 0.35, "sine", 0.38]); // 低音托底
+    playNotes(notes);
   }
-  function sndBad(){ playSound(SOUNDS.bad); }
-  function sndOver(){ playSound(SOUNDS.over); }
-  function sndSpawn(){ playSound(SOUNDS.spawn); }
-  function sndAlmost(){ playSound(SOUNDS.almost); }
+  function sndBad(){ playNotes([[196, 0, 0.14, "sine", 0.18]]); }
+  function sndOver(){
+    playNotes([[392, 0, 0.35, "triangle", 0.45], [330, 0.17, 0.35, "triangle", 0.45],
+               [262, 0.34, 0.35, "triangle", 0.45], [196, 0.51, 0.5, "triangle", 0.45]]);
+  }
+  function sndSpawn(){
+    playNotes([[660, 0, 0.1, "sine", 0.2], [880, 0.07, 0.12, "sine", 0.2]]);
+  }
+  function sndAlmost(){
+    playNotes([[1175, 0, 0.22, "sine", 0.13], [1568, 0.06, 0.28, "sine", 0.1]]);
+  }
 
   /* ---------- 震动 ---------- */
   // 安卓用 navigator.vibrate；iPhone 的 Safari 不支持它，
@@ -1221,7 +1166,7 @@
     if(e.pointerType === "mouse" && e.button !== 0) return;
     if(locked || gameOver || pieces[index].used) return;
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
-    // 按下这一刻 ensureAudio() 已把音效元素解锁，松手放下直接响。
+    // 按下这一刻 ensureAudio() 已把音频通道解锁，松手放下直接响。
     ensureAudio();
     buzz(12); // 拿起震动
     var piece = pieces[index];
