@@ -521,6 +521,11 @@
   var audioWanted = false; // 现在是否应该占着音频会话
   var placeNoteIdx = 0; // 下一个落子音的序号
   var audioDebug = { plays: 0, lastKey: "", lastState: "", resumes: 0, lastPlayAt: 0, lastUpAt: 0 };
+  // 通道还没醒时要播的声音先排在这里，醒来的瞬间立刻播。
+  // 这是“刚打开放第一个方块没声音”的根源：第一下拖放时通道还在
+  // 唤醒途中，落子声在挂起状态下发出去会被 iOS 吞掉（或时钟一跳
+  // 就排到了过去），后面通道醒着了就都正常。排队等醒，第一声不丢。
+  var pendingSounds = [];
 
   // 全部音效的音符表 [频率, 延迟秒, 时长秒, 波形, 音量]。
   // 放下方块依次奏出五声音阶，像敲木琴一样越放越顺耳；
@@ -658,6 +663,10 @@
         else buffer.getChannelData(0).set(pcm);
         soundBuffers[key] = buffer;
       });
+      // 通道一醒就播排队的声音（resume 的回调之外再加一道保险）
+      actx.onstatechange = function(){
+        if(actx && actx.state === "running") flushPendingSounds();
+      };
       return true;
     }catch(e){
       masterGain = null; soundBuffers = {};
@@ -672,6 +681,7 @@
   // 通道，所以不能再低了。手指按下的第一时间启动（见 primeAudio），
   // 只在玩的时候开，停的时机见 releaseAudioSession。
   var keepAliveSrc = null, keepAliveBuf = null;
+  var keepAliveStale = false; // 保活音源是在通道没醒时启动的，醒来要重启一次
   function startKeepAlive(){
     if(!actx || muted || !audioReady || document.hidden || keepAliveSrc) return;
     try{
@@ -688,6 +698,7 @@
       src.connect(masterGain);
       src.onended = function(){ if(keepAliveSrc === src) keepAliveSrc = null; };
       keepAliveSrc = src;
+      keepAliveStale = actx.state !== "running";
       src.start(0);
     }catch(e){ keepAliveSrc = null; }
   }
@@ -735,6 +746,7 @@
     var old = actx;
     stopKeepAlive();
     stopActiveSources();
+    unlockTicked = false; // 新上下文要在手势里重新解锁一次
     actx = createCtx();
     keepAliveBuf = null; // 缓冲区绑在旧上下文上，换新上下文要重做
     needsRebuild = false;
@@ -752,14 +764,17 @@
       rebuildContext();
       if(!actx) return;
     }
-    if(actx.state === "running") return;
+    if(actx.state === "running"){ flushPendingSounds(); return; }
     audioDebug.resumes++;
     var ctx = actx;
     try{
       var p = ctx.resume();
       if(p && p.then) p.then(function(){
         // 唤醒途中已经切走/关声音了：醒来立刻再挂起，不占会话
-        if(actx === ctx && !audioWanted) suspendCtx();
+        if(actx === ctx && !audioWanted){ pendingSounds.length = 0; suspendCtx(); return; }
+        // 醒来的这一刻把排队的声音播出去：刚打开的第一个落子声
+        // 就是在这里补上的，不会再被吞掉
+        if(actx === ctx) flushPendingSounds();
       }, function(){
         if(actx === ctx) needsRebuild = true;
       });
@@ -774,6 +789,56 @@
       if(actx === ctx && ctx.state !== "running" && audioWanted)
         needsRebuild = true;
     }, 700);
+  }
+
+  // 在手势里播一帧听不见的声音，是 iOS 上最经典的解锁动作：
+  // 通道没醒时每次触摸都试，醒了就不用再试了。
+  var unlockTicked = false;
+  function unlockTick(){
+    if(!actx || unlockTicked || !masterGain) return;
+    try{
+      var b = actx.createBuffer(1, 1, actx.sampleRate);
+      var s = actx.createBufferSource();
+      s.buffer = b;
+      s.connect(masterGain);
+      s.start(0);
+      if(actx.state === "running") unlockTicked = true;
+    }catch(e){}
+  }
+  // 真正把一个音效播出去。排在 currentTime 稍后一点点，
+  // 绝不排到 0——通道刚醒时时钟可能已经跳过去了，排在过去的声音
+  // 会被整段跳过，这正是第一声消失的一种方式。
+  function startSoundNow(key){
+    if(!actx || !soundBuffers[key]) return;
+    var src = actx.createBufferSource();
+    src.buffer = soundBuffers[key];
+    src.connect(masterGain);
+    activeSources.push(src);
+    src.onended = function(){
+      var idx = activeSources.indexOf(src);
+      if(idx >= 0) activeSources.splice(idx, 1);
+      try{ src.disconnect(); }catch(e){}
+    };
+    try{ src.start(actx.currentTime + 0.004); }
+    catch(e){ try{ src.start(); }catch(e2){} }
+  }
+  // 通道醒来时调用：播掉排队的声音，保活音源若是在没醒时启动的
+  // 也重启一次（同样可能被吞，保活死了后面每声都要等硬件启动）。
+  function flushPendingSounds(){
+    if(!actx || actx.state !== "running") return;
+    if(keepAliveStale){
+      keepAliveStale = false;
+      stopKeepAlive();
+      startKeepAlive();
+    }
+    if(!pendingSounds.length) return;
+    var list = pendingSounds;
+    pendingSounds = [];
+    if(muted || !audioWanted || document.hidden) return;
+    var now = performance.now();
+    list.forEach(function(p){
+      if(now - p.at < 2500) startSoundNow(p.key); // 太旧的就不补了，免得声音和画面对不上
+    });
   }
 
   /* ---- 备用通道：没有 Web Audio 的老浏览器才用 <audio> 播放器 ----
@@ -918,6 +983,7 @@
   // 挂起上下文、交还会话。切到任何软件，音量都是它原来的。
   function releaseAudioSession(){
     audioWanted = false;
+    pendingSounds.length = 0;
     clearTimeout(idleTimer); idleTimer = null;
     stopKeepAlive();
     stopActiveSources();
@@ -935,6 +1001,7 @@
     audioWanted = true;
     setSessionPlayback(true);
     resumeCtx();
+    unlockTick();
     startKeepAlive();
   }
   function ensureAudio(){
@@ -942,7 +1009,7 @@
     audioReady = true;
     audioWanted = true;
     setSessionPlayback(true);
-    if(actx){ resumeCtx(); startKeepAlive(); }
+    if(actx){ resumeCtx(); unlockTick(); startKeepAlive(); }
     if(!actx) unlockFallbackBatch(); // 重建失败时退到备用通道
     armIdleStop();
   }
@@ -988,22 +1055,26 @@
     audioDebug.lastPlayAt = performance.now();
     if(actx && actx.state !== "closed" && soundBuffers[key]){
       setSessionPlayback(true);
-      resumeCtx(); // 万一还挂起着（刚打开就快速放下），立刻唤醒；被打断则换新上下文
-      if(!actx || !soundBuffers[key]){ fallbackPlay(key); return; }
+      if(actx.state === "running"){
+        audioDebug.lastState = actx.state;
+        startSoundNow(key); // 通道醒着：立刻播现成的缓冲区，零等待
+        return;
+      }
+      // 通道还没醒（刚打开放第一个方块就是这种时候）：先把声音
+      // 排队再唤醒，醒来的瞬间 flushPendingSounds 把它播出去。
+      // 以前直接在挂起状态下 start(0)，iOS 把这一声吞了——
+      // 后面通道醒着所以都正常，只有第一声没声音。
+      var queued = { key: key, at: performance.now() };
+      pendingSounds.push(queued);
+      resumeCtx(); // 立刻唤醒；被打断则换新上下文，排队的声音照样补播
+      unlockTick();
+      if(!actx || !soundBuffers[key]){
+        var qi = pendingSounds.indexOf(queued);
+        if(qi >= 0) pendingSounds.splice(qi, 1);
+        fallbackPlay(key);
+        return;
+      }
       audioDebug.lastState = actx.state;
-      var src = actx.createBufferSource();
-      src.buffer = soundBuffers[key];
-      src.connect(masterGain);
-      activeSources.push(src);
-      src.onended = function(){
-        var idx = activeSources.indexOf(src);
-        if(idx >= 0) activeSources.splice(idx, 1);
-        try{ src.disconnect(); }catch(e){}
-      };
-      // 立刻播现成的缓冲区：不解码、不定位、不等就绪。
-      // 就算上下文还在唤醒途中，声音也会在醒来的那一刻响起，不会丢。
-      try{ src.start(0); }
-      catch(e){ try{ src.start(actx.currentTime); }catch(e2){} }
       return;
     }
     audioDebug.lastState = "fallback";
@@ -1033,6 +1104,7 @@
       contextState: actx ? actx.state : "fallback",
       sessionType: (navigator.audioSession && navigator.audioSession.type) || "",
       keepAliveOn: !!keepAliveSrc,
+      pendingSounds: pendingSounds.length,
       needsRebuild: needsRebuild,
       sampleRate: actx ? actx.sampleRate : 0,
       baseLatencyMs: actx && actx.baseLatency ? Math.round(actx.baseLatency * 1000) : 0,
