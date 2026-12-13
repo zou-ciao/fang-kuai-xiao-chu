@@ -86,6 +86,9 @@
   .stat .label{font-size:11px;letter-spacing:.14em;color:var(--muted);font-weight:700}
   .stat .value{font-size:24px;font-weight:900;line-height:1.15;font-variant-numeric:tabular-nums}
   .stat.score .value{font-size:29px;color:var(--accent);text-shadow:0 0 18px rgba(63,214,232,.55)}
+  .stat.score .value{display:inline-block}
+  .stat.score .value.pop{animation:scorepop .45s cubic-bezier(.2,1.6,.4,1)}
+  @keyframes scorepop{0%{transform:scale(1)}35%{transform:scale(1.28)}100%{transform:scale(1)}}
   .stat .sub{font-size:11px;color:var(--muted);font-weight:600;min-height:14px}
   .icon-btns{display:flex;flex-direction:column;gap:8px}
   .icon-btn{
@@ -109,6 +112,14 @@
     touch-action:none;position:relative;
   }
   .board-wrap.clear-pulse .board{animation:boardpulse .45s ease-out}
+  .board-wrap.board-shake .board{animation:boardshake .42s ease-out}
+  @keyframes boardshake{
+    0%{transform:translate(0,0) rotate(0)}
+    25%{transform:translate(-3px,2px) rotate(-.35deg)}
+    55%{transform:translate(3px,-2px) rotate(.35deg)}
+    80%{transform:translate(-1px,1px) rotate(-.15deg)}
+    100%{transform:translate(0,0) rotate(0)}
+  }
   @keyframes boardpulse{
     0%{transform:scale(1)}
     35%{transform:scale(1.012)}
@@ -175,7 +186,7 @@
   .cell.clearing{animation:clearflash .34s ease-in forwards;z-index:2}
   @keyframes clearflash{
     0%{filter:brightness(1.5);transform:scale(1)}
-    35%{filter:brightness(2.1);transform:scale(1.18)}
+    35%{filter:brightness(2.3);transform:scale(1.32)}
     100%{filter:brightness(2.6);transform:scale(.15) rotate(14deg);opacity:0}
   }
   .particle{
@@ -189,7 +200,7 @@
   }
   .praise{
     position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);
-    font-size:40px;font-weight:900;color:#fff;pointer-events:none;z-index:6;
+    font-size:44px;font-weight:900;color:#fff;pointer-events:none;z-index:6;
     text-shadow:0 3px 0 rgba(0,0,0,.25),0 6px 22px rgba(0,0,0,.4);
     opacity:0;white-space:nowrap;text-align:center;line-height:1.1;
   }
@@ -197,13 +208,13 @@
   .praise.show{animation:praise 1s ease-out forwards}
   @keyframes praise{
     0%{opacity:0;transform:translate(-50%,-38%) scale(.6)}
-    18%{opacity:1;transform:translate(-50%,-50%) scale(1.12)}
+    18%{opacity:1;transform:translate(-50%,-50%) scale(1.2)}
     30%{transform:translate(-50%,-52%) scale(1)}
     75%{opacity:1}
     100%{opacity:0;transform:translate(-50%,-72%) scale(1)}
   }
   .float-score{
-    position:absolute;font-weight:900;font-size:24px;color:#fff;pointer-events:none;z-index:6;
+    position:absolute;font-weight:900;font-size:27px;color:#fff;pointer-events:none;z-index:6;
     text-shadow:0 2px 6px rgba(0,0,0,.45);transform:translate(-50%,-50%);white-space:nowrap;
   }
 
@@ -321,7 +332,8 @@
   }
   @media (prefers-reduced-motion: reduce){
     .cell.placed,.piece.spawn,.praise.show,.piece.shake,body::before,
-    .cell.will-clear,.cell.almost,.slot.can-clear,.board-wrap.clear-pulse .board{animation:none}
+    .cell.will-clear,.cell.almost,.slot.can-clear,.board-wrap.clear-pulse .board,
+    .board-wrap.board-shake .board,.stat.score .value.pop{animation:none}
     .praise.show{opacity:1}
   }
 </style>
@@ -487,15 +499,17 @@
   // 1) 以前每次出声前都把进度拨回 0，iPhone 上“定位到 0”本身要等一会儿
   //    才开始播。现在播放器放完立刻自己归零备好，出声时不再定位，
   //    只有同一个声音还没放完就又要响时才拨回去。
-  // 2) 以前按下/松手时先静音试播解锁一堆播放器，真声排在后面。
-  //    现在所有路径都是真声先响，解锁一小批（3 个）排在真声后面做，
-  //    消除声也提前到画棋盘之前和落子声一起发，不等重绘。
+  // 2) 拿起方块不出声（用户要求去掉）。按下那一刻静音做两件事：
+  //    把音频通道唤醒、把下一个要响的落子播放器静音试播一遍热好，
+  //    拖动这段时间足够它们就绪，松手落子直接出声，不用现起播。
+  //    解锁排在真声后面做，消除声也提前到画棋盘之前和落子声一起发。
   // 3) 短音一停，iPhone 就让音频通道休眠，下一声要重新唤醒，这也是延迟。
   //    玩的时候用一段听不见的极低音量循环音把通道保持唤醒（见 warmEl），
-  //    25 秒没动静、切后台、切别的软件、关声音时立刻停掉，
+  //    60 秒没动静、切后台、切别的软件、关声音时立刻停掉，
   //    不长期占用会话，别的软件音量不受影响、不会被放大。
   var muted = false;
   var audioReady = false; // 第一次手指按下之前不尝试出声，免得被系统拦下还报错
+  var placeNoteIdx = 0; // 下一个落子音的序号，拿起时提前把它的播放器热好
   var soundEls = {}, soundUnlocked = {};
 
   // 把音符表 [频率, 延迟秒, 时长秒, 波形, 音量] 合成一段 WAV
@@ -515,9 +529,9 @@
         var wave = type === "triangle"
           ? (phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase)
           : Math.sin(2 * Math.PI * freq * t);
-        // 3ms 起音（再慢耳朵就觉得声音迟到），之后指数衰减，尾巴 12ms 淡出
-        var env = t < 0.003 ? t / 0.003
-          : Math.exp(-4.2 * (t - 0.003) / Math.max(dur - 0.003, 0.01));
+        // 1.2ms 起音（再慢耳朵就觉得声音迟到），之后指数衰减，尾巴 12ms 淡出
+        var env = t < 0.0012 ? t / 0.0012
+          : Math.exp(-4.2 * (t - 0.0012) / Math.max(dur - 0.0012, 0.01));
         var remain = dur - t;
         if(remain < 0.012) env *= remain / 0.012;
         buf[start + j] += wave * vol * env;
@@ -549,7 +563,6 @@
   // 媒体通道音量和抖音一致，音量给足、加泛音变亮，小喇叭也听得清。
   var PLACE_FREQS = [262, 294, 330, 392, 440, 523];
   var SOUND_NOTES = {
-    pickup: [[523, 0, 0.1, "triangle", 0.34], [1046, 0, 0.06, "sine", 0.14], [2093, 0, 0.03, "sine", 0.1]],
     bad: [[196, 0, 0.16, "triangle", 0.3]],
     spawn: [[660, 0, 0.12, "triangle", 0.34], [880, 0.07, 0.15, "triangle", 0.34]],
     almost: [[1175, 0, 0.24, "sine", 0.22], [1568, 0.06, 0.3, "sine", 0.18]],
@@ -558,25 +571,26 @@
   };
   PLACE_FREQS.forEach(function(f, idx){
     SOUND_NOTES["place" + idx] =
-      [[f, 0, 0.36, "triangle", 0.52], [f * 2, 0, 0.2, "sine", 0.2],
-       [f * 3, 0, 0.1, "sine", 0.07], [f * 4, 0, 0.035, "sine", 0.12],
-       [180, 0, 0.08, "triangle", 0.16]];
+      [[f, 0, 0.36, "triangle", 0.55], [f * 2, 0, 0.2, "sine", 0.22],
+       [f * 3, 0, 0.1, "sine", 0.08], [f * 4, 0, 0.035, "sine", 0.2],
+       [f * 6, 0, 0.02, "sine", 0.09], [150, 0, 0.09, "triangle", 0.24]];
   });
   [523, 587, 659, 740].forEach(function(base, idx){
     var count = 4 + idx, notes = [];
     for(var i = 0; i < count; i++){
-      notes.push([base * Math.pow(1.26, i), i * 0.055, 0.32, "triangle", 0.46]);
-      notes.push([base * 2 * Math.pow(1.26, i), i * 0.055 + 0.02, 0.26, "sine", 0.17]); // 高音闪烁
+      notes.push([base * Math.pow(1.26, i), i * 0.042, 0.32, "triangle", 0.5]);
+      notes.push([base * 2 * Math.pow(1.26, i), i * 0.042 + 0.012, 0.26, "sine", 0.2]); // 高音闪烁
     }
-    notes.push([base / 2, 0, 0.38, "triangle", 0.34]); // 低音托底
+    notes.push([base * Math.pow(1.26, count), count * 0.042, 0.45, "sine", 0.22]); // 收尾高音
+    notes.push([base / 2, 0, 0.38, "triangle", 0.36]); // 低音托底
+    notes.push([98, 0, 0.16, "sine", 0.3]); // 一记低音重击，消除更有分量
     SOUND_NOTES["clear" + idx] = notes;
   });
-  // 解锁顺序交错排：头几批就把拿起、落子、消除、刷新都备好，
-  // 不用等解锁完六个落子音才轮到消除声
-  var SOUND_ORDER = ["pickup", "place0", "clear0", "spawn",
-    "place1", "clear1", "bad", "almost",
-    "place2", "clear2", "place3", "clear3",
-    "place4", "place5", "over"];
+  // 解锁顺序交错排：头几批就把落子、消除、刷新、差一格都备好
+  // （spawn/almost 是非手势时刻响的，最需要提前解锁）
+  var SOUND_ORDER = ["place0", "clear0", "spawn", "almost",
+    "place1", "clear1", "bad", "place2",
+    "clear2", "place3", "clear3", "place4", "place5", "over"];
   // 页面一打开就合成并预载好每个播放器，第一下出声零等待
   SOUND_ORDER.forEach(function(key){
     var el = new Audio();
@@ -594,19 +608,20 @@
     soundUnlocked[key] = false;
   });
 
-  // 在手指手势里静音试播来解锁播放器，之后非手势时刻也能出声。
-  // 一次只解锁一小批，免得十几个播放器同时抢音频会话；
-  // 几次按下/松手之内就全部解锁完。
-  function unlockSound(key){
+  // 在手指手势里静音试播来解锁/热好播放器，之后非手势时刻也能出声。
+  // 一次解锁五个：拿起时没有声音要护着，可以多热几个，
+  // 按下加拖动两次就全部解锁完。force 时已解锁的也再热一遍，
+  // 免得播放器放凉了松手还要现起播。
+  function unlockSound(key, force){
     var el = soundEls[key];
-    if(!el || soundUnlocked[key] || el._unlocking || el._realPlaying) return;
+    if(!el || (!force && soundUnlocked[key]) || el._unlocking || el._realPlaying) return;
     el._unlocking = true;
     el.muted = true;
     var done = function(ok){
       el._unlocking = false;
       el.muted = false;
       if(ok) soundUnlocked[key] = true;
-      // 真声已经在响就别打断它（比如拿起声紧跟着解锁）
+      // 真声已经在响就别打断它（比如刚热好就松手落子）
       if(!el._realPlaying){
         try{ el.pause(); el.currentTime = 0; }catch(e){}
       }
@@ -619,7 +634,7 @@
   }
   // 保活循环：40Hz、音量只有满格的千分之一点五，手机喇叭放不出来、听不见，
   // 但它一直在播，iPhone 就不会让音频通道休眠，下一声不用重新唤醒。
-  // 只在玩的时候开：25 秒没动静自动停，切后台/切软件/关声音立刻停。
+  // 只在玩的时候开：60 秒没动静自动停（想久一点也不休眠），切后台/切软件/关声音立刻停。
   function makeWarmLoopUrl(){
     var sr = 22050, len = sr * 2, bytes = 44 + len * 2;
     var ab = new ArrayBuffer(bytes), v = new DataView(ab);
@@ -654,7 +669,7 @@
   function startWarmLoop(){
     if(muted || !audioReady || document.hidden) return;
     clearTimeout(warmTimer);
-    warmTimer = setTimeout(stopWarmLoop, 25000); // 25 秒没动静就交还通道
+    warmTimer = setTimeout(stopWarmLoop, 60000); // 60 秒没动静就交还通道
     if(warmEl.paused){
       try{
         var p = warmEl.play();
@@ -673,9 +688,11 @@
     var now = Date.now();
     if(now - lastUnlockBatchAt < 80) return; // 同一下手势的多个事件只解锁一批
     lastUnlockBatchAt = now;
+    // 下一个要响的落子音排最前面先热好，松手那一刻直接出声
+    var order = ["place" + (placeNoteIdx % PLACE_FREQS.length)].concat(SOUND_ORDER);
     var batch = 0;
-    for(var i = 0; i < SOUND_ORDER.length && batch < 3; i++){
-      var key = SOUND_ORDER[i];
+    for(var i = 0; i < order.length && batch < 5; i++){
+      var key = order[i];
       if(!soundUnlocked[key] && !soundEls[key]._unlocking && !soundEls[key]._realPlaying){
         unlockSound(key);
         batch++;
@@ -707,7 +724,7 @@
     if(document.hidden) stopAllSounds();
     else{
       SOUND_ORDER.forEach(function(key){ soundUnlocked[key] = false; });
-      startWarmLoop(); // 回到前台先把通道唤醒，第一下拿起就不用等
+      startWarmLoop(); // 回到前台先把通道唤醒，按下拿起时通道已经醒着
     }
   });
   window.addEventListener("pagehide", stopAllSounds);
@@ -736,9 +753,12 @@
       startWarmLoop(); // 真声之后再保活，不挡这一声
     }catch(e){ el._realPlaying = false; }
   }
-  // 拿起方块的轻响：既是手感反馈，也让通道在按下那一刻就真正发声
-  function sndPickup(){ playSound("pickup"); }
-  var placeNoteIdx = 0;
+  // 拿起方块不出声（用户要求去掉）：按下时只静音热好下一个落子播放器，
+  // 通道和播放器都醒着，松手落子的声音才来得快
+  function primeNextPlace(){
+    if(muted || !audioReady) return;
+    unlockSound("place" + (placeNoteIdx % PLACE_FREQS.length), true);
+  }
   function sndPlace(){
     playSound("place" + (placeNoteIdx % PLACE_FREQS.length));
     placeNoteIdx++;
@@ -1073,18 +1093,19 @@
       { transform:"translate(-50%,-190%)", opacity:0 }
     ], { duration:850, easing:"ease-out" }).onfinish = function(){ el.remove(); };
   }
-  function burst(r, c, color){
+  function burst(r, c, color, count){
+    count = count || 9;
     var cell = cellEls[r][c], wrapRect = boardWrap.getBoundingClientRect(), rect = cell.getBoundingClientRect();
     var cx = rect.left - wrapRect.left + rect.width/2, cy = rect.top - wrapRect.top + rect.height/2;
-    for(var i=0;i<6;i++){
+    for(var i=0;i<count;i++){
       var p = document.createElement("div");
       p.className = "particle" + (i % 2 ? " round" : "");
-      var sz = 8 + Math.random()*7;
+      var sz = 8 + Math.random()*8;
       p.style.width = sz + "px"; p.style.height = sz + "px";
       p.style.left = cx + "px"; p.style.top = cy + "px";
-      p.style.background = i === 5 ? "#ffffff" : COLORS[color][i % 3];
+      p.style.background = i % 6 === 5 ? "#ffffff" : COLORS[color][i % 3];
       boardWrap.appendChild(p);
-      var ang = Math.random()*Math.PI*2, dist = 30 + Math.random()*52;
+      var ang = Math.random()*Math.PI*2, dist = 36 + Math.random()*68;
       var midX = Math.cos(ang)*dist*0.6, midY = Math.sin(ang)*dist*0.6 - 14;
       p.animate([
         { transform:"translate(0,0) rotate(0deg) scale(1)", opacity:1 },
@@ -1178,7 +1199,6 @@
     var piece = pieces[index];
     if(locked || gameOver || !piece || piece.used || !canPlace(piece.shape, r, c)) return false;
     locked = true;
-    clearPreview();
     selected = -1; kbOrigin = null;
     var placed = piece.shape.cells.map(function(cell){ return [r+cell[0], c+cell[1]]; });
     placed.forEach(function(rc){ grid[rc[0]][rc[1]] = piece.color; });
@@ -1203,10 +1223,12 @@
       sndClear(lineCount, combo + 1); // combo 下面才 +1，这里先按 +1 后的算
       placeNoteIdx += 2; // 消除后音阶往上跳，更有成就感
     }
+    clearPreview();
     renderBoard(placed);
     var centerR = 0, centerC = 0;
     placed.forEach(function(rc){ centerR += rc[0]; centerC += rc[1]; });
     rippleAt(centerR/placed.length, centerC/placed.length, COLORS[piece.color][0], false);
+    burst(Math.round(centerR/placed.length), Math.round(centerC/placed.length), piece.color, 4); // 落子溅起一点小碎屑
     renderTray(false);
 
     function finish(){
@@ -1227,7 +1249,7 @@
       if(gaps.length) setTimeout(function(){
         sndAlmost();
         gaps.forEach(function(g){ burst(g[0], g[1], piece.color); });
-      }, 130);
+      }, 90);
       // 连消宽容一次：断一次不立刻清零，下一次消除还能接上
       if(combo > 0 && !comboGrace) comboGrace = true;
       else { combo = 0; comboGrace = false; }
@@ -1268,19 +1290,23 @@
     floatScore(placed[0][0], placed[0][1], "+" + gained);
     flashLines(fullRows, fullCols);
     rippleAt(centerR/placed.length, centerC/placed.length, "rgba(255,255,255,.9)", true);
-    boardWrap.classList.remove("clear-pulse");
+    boardWrap.classList.remove("clear-pulse","board-shake");
     void boardWrap.offsetWidth;
-    boardWrap.classList.add("clear-pulse");
-    if(fullClear) confetti(62);
-    else if(lineCount >= 2 || combo >= 3) confetti(36);
-    else if(combo === 2) confetti(18);
+    // 多消/全清棋盘轻轻震一下，单消只是脉冲一下
+    boardWrap.classList.add(lineCount >= 2 || fullClear ? "board-shake" : "clear-pulse");
+    scoreEl.classList.remove("pop"); void scoreEl.offsetWidth; scoreEl.classList.add("pop");
+    if(fullClear) confetti(90);
+    else if(lineCount >= 2 || combo >= 3) confetti(46);
+    else if(combo === 2) confetti(26);
+    else confetti(12); // 单消也撒一点，不冷场
+    setTimeout(function(){ rippleAt(centerR/placed.length, centerC/placed.length, "rgba(255,255,255,.7)", true); }, 130); // 第二圈波纹追上来
 
     // 从刚放下的方块向外波浪式逐格爆开
     clearCells.forEach(function(rc){
       var dist = Math.min.apply(null, placed.map(function(p){
         return Math.abs(p[0]-rc[0]) + Math.abs(p[1]-rc[1]);
       }));
-      var delay = Math.min(dist * 34, 200);
+      var delay = Math.min(dist * 26, 150);
       var el = cellEls[rc[0]][rc[1]], color = grid[rc[0]][rc[1]];
       el.style.animationDelay = delay + "ms";
       el.classList.add("clearing");
@@ -1344,10 +1370,11 @@
     if(e.pointerType === "mouse" && e.button !== 0) return;
     if(locked || gameOver || pieces[index].used) return;
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
-    // 按下这一刻拿起声立刻响，解锁/保活排在真声后面做，松手放下直接响。
+    // 拿起不出声：按下这一刻静音把通道唤醒、把下一个落子播放器热好，
+    // 拖动这段时间足够它们就绪，松手放下声音立刻来。
     primeAudio();
-    sndPickup();
     ensureAudio();
+    primeNextPlace();
     buzz(12); // 拿起震动
     var piece = pieces[index];
     var m = boardMetrics();
@@ -1471,11 +1498,11 @@
     } else if(!cancelled && d.valid && d.origin){
       d.ghost.remove();
       placePiece(d.index, d.origin.r, d.origin.c); // 落子声先响
-      ensureAudio(); // 解锁/保活排在真声后面
+      setTimeout(ensureAudio, 150); // 解锁排到声音响过之后，不跟真声抢通道
     } else {
       // 放不下不惩罚：方块轻轻飞回托盘（落点对准托盘里的原尺寸原位置）
       if(!cancelled) sndBad();
-      ensureAudio();
+      setTimeout(ensureAudio, 150);
       var target = d.srcEl.getBoundingClientRect();
       var contentW = target.width - 20, contentH = target.height - 20;
       var tx = (target.left + 10) - (d.ghostW - contentW)/2;
