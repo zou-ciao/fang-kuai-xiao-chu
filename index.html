@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="color-scheme" content="dark" />
-<meta name="theme-color" content="#2e4078" />
+<meta name="theme-color" content="#2b3a75" />
 <meta http-equiv="Cache-Control" content="no-cache" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="mobile-web-app-capable" content="yes" />
@@ -32,70 +32,91 @@
 <style>
   :root{
     color-scheme: dark;
-    --bg:#42579b;
-    --bg2:#2e4078;
-    --panel:rgba(255,255,255,.1);
-    --board:#1a2145;
-    --cell:#242d57;
-    --cell-edge:rgba(255,255,255,.05);
+    --bg:#3a4f96;
+    --bg2:#232f63;
+    --bg3:#161e42;
+    --panel:linear-gradient(160deg,rgba(255,255,255,.16),rgba(255,255,255,.07));
+    --panel-edge:rgba(255,255,255,.16);
+    --card:linear-gradient(165deg,rgba(74,94,168,.92),rgba(38,50,105,.94));
+    --board:linear-gradient(160deg,#202a58,#141b3d);
+    --cell:#283262;
+    --cell-edge:rgba(255,255,255,.06);
     --ink:#f2f6ff;
-    --muted:#aebfe6;
+    --muted:#b9c8ee;
     --accent:#3fd6e8;
-    --shadow:0 18px 40px rgba(10,16,45,.45);
-    --slot:rgba(255,255,255,.07);
-    --slot-edge:rgba(255,255,255,.16);
+    --shadow:0 22px 48px rgba(6,10,34,.5);
+    --slot:linear-gradient(165deg,rgba(255,255,255,.11),rgba(255,255,255,.05));
+    --slot-edge:rgba(255,255,255,.15);
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  html,body{margin:0;padding:0;overflow-x:hidden}
+  /* 全屏：html 也刷上背景色，上下拉动/刘海/底部安全区露出的
+     都是同一片蓝，不再有黑边。 */
+  html{margin:0;padding:0;height:100%;background:var(--bg3);overflow:hidden}
   body{
+    margin:0;padding:0;
     font-family:ui-rounded,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
     color:var(--ink);
-    background:linear-gradient(180deg,var(--bg),var(--bg2));
-    min-height:100dvh;
+    background:
+      radial-gradient(120% 70% at 50% -10%, rgba(120,170,255,.35), transparent 60%),
+      linear-gradient(180deg,var(--bg) 0%,var(--bg2) 52%,var(--bg3) 100%);
+    height:100vh;height:100svh;height:100dvh;
     user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;
     overscroll-behavior:none;
-    overflow-x:hidden;
+    overflow:hidden;
   }
   /* 背景柔光慢慢漂移，营造放松氛围 */
   body::before{
     content:"";position:fixed;inset:-20%;pointer-events:none;z-index:0;
     background:
-      radial-gradient(38% 30% at 18% 12%, rgba(120,220,255,.20), transparent 70%),
-      radial-gradient(42% 34% at 85% 78%, rgba(255,150,210,.14), transparent 70%),
-      radial-gradient(30% 26% at 72% 18%, rgba(255,220,130,.12), transparent 70%);
+      radial-gradient(38% 30% at 18% 12%, rgba(120,220,255,.22), transparent 70%),
+      radial-gradient(42% 34% at 85% 78%, rgba(255,150,210,.16), transparent 70%),
+      radial-gradient(30% 26% at 72% 18%, rgba(255,220,130,.13), transparent 70%),
+      radial-gradient(36% 30% at 12% 88%, rgba(110,255,190,.10), transparent 70%);
     animation:drift 22s ease-in-out infinite alternate;
+  }
+  /* 一层淡淡的点阵，铺满全屏，边缘渐隐 */
+  body::after{
+    content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+    background-image:radial-gradient(rgba(255,255,255,.09) 1.2px, transparent 1.7px);
+    background-size:26px 26px;
+    -webkit-mask-image:radial-gradient(90% 80% at 50% 45%, #000 30%, transparent 100%);
+    mask-image:radial-gradient(90% 80% at 50% 45%, #000 30%, transparent 100%);
   }
   @keyframes drift{
     from{transform:translate(-2%,-1%) scale(1)}
     to{transform:translate(2%,2%) scale(1.06)}
   }
+  /* 布局占满整个屏幕高度：顶栏贴顶、棋盘在中间自适应居中、
+     托盘和提示贴底，中间多出来的高度变成呼吸感，不留黑边。 */
   .wrap{
     position:relative;z-index:1;
-    max-width:560px;margin:0 auto;
-    padding:8px 2px 8px;
-    display:flex;flex-direction:column;align-items:center;gap:8px;
+    width:100%;max-width:600px;margin:0 auto;
+    height:100vh;height:100svh;height:100dvh;
+    padding:calc(10px + env(safe-area-inset-top, 0px)) 10px
+      max(10px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+    display:flex;flex-direction:column;align-items:stretch;gap:10px;
   }
 
   /* ---------- 顶栏 ---------- */
-  .topbar{width:min(calc(100vw - 4px),548px);display:flex;align-items:stretch;gap:8px}
+  .topbar{flex:none;display:flex;align-items:stretch;gap:9px}
   .stat{
-    flex:1;background:var(--panel);border-radius:16px;
-    padding:5px 10px 6px;text-align:center;
-    box-shadow:0 4px 14px rgba(10,16,45,.25), inset 0 1px 0 rgba(255,255,255,.14);
+    flex:1;background:var(--panel);border:1px solid var(--panel-edge);border-radius:19px;
+    padding:7px 10px 8px;text-align:center;
+    box-shadow:0 8px 20px rgba(8,12,40,.32), inset 0 1px 0 rgba(255,255,255,.18);
     display:flex;flex-direction:column;justify-content:center;min-width:0;
   }
-  .stat .label{font-size:11px;letter-spacing:.14em;color:var(--muted);font-weight:700}
-  .stat .value{font-size:24px;font-weight:900;line-height:1.15;font-variant-numeric:tabular-nums}
-  .stat.score .value{font-size:29px;color:var(--accent);text-shadow:0 0 18px rgba(63,214,232,.55)}
+  .stat .label{font-size:11px;letter-spacing:.18em;color:var(--muted);font-weight:700}
+  .stat .value{font-size:25px;font-weight:900;line-height:1.18;font-variant-numeric:tabular-nums}
+  .stat.score .value{font-size:31px;color:var(--accent);text-shadow:0 0 20px rgba(63,214,232,.6)}
   .stat.score .value{display:inline-block}
   .stat.score .value.pop{animation:scorepop .45s cubic-bezier(.2,1.6,.4,1)}
   @keyframes scorepop{0%{transform:scale(1)}35%{transform:scale(1.28)}100%{transform:scale(1)}}
   .stat .sub{font-size:11px;color:var(--muted);font-weight:600;min-height:14px}
-  .icon-btns{display:flex;flex-direction:column;gap:8px}
+  .icon-btns{display:flex;flex-direction:column;gap:9px}
   .icon-btn{
-    width:44px;flex:1;border:none;border-radius:14px;cursor:pointer;
+    width:47px;flex:1;border:1px solid var(--panel-edge);border-radius:16px;cursor:pointer;
     background:var(--panel);color:var(--ink);
-    box-shadow:0 4px 14px rgba(10,16,45,.25), inset 0 1px 0 rgba(255,255,255,.14);
+    box-shadow:0 8px 20px rgba(8,12,40,.32), inset 0 1px 0 rgba(255,255,255,.18);
     display:flex;align-items:center;justify-content:center;
     font-family:inherit;font-size:12px;font-weight:800;padding:0 4px;
   }
@@ -104,12 +125,22 @@
   .icon-btn.confirm{background:#e5484d;color:#fff;width:auto;padding:0 10px}
 
   /* ---------- 棋盘 ---------- */
-  .board-wrap{position:relative;width:min(calc(100vw - 4px),548px,calc(100dvh - 262px));min-width:280px}
+  /* 棋盘区吃掉顶栏和托盘之间的全部剩余高度，棋盘在里面按
+     宽高较小的一边取最大正方形并居中——屏幕多高都铺满，
+     不再靠固定高度公式硬算、底下留一条黑边。 */
+  .board-wrap{
+    position:relative;flex:1 1 auto;min-height:0;
+    display:flex;align-items:center;justify-content:center;
+    container-type:size;
+  }
   .board{
-    width:100%;aspect-ratio:1/1;
-    background:var(--board);border-radius:16px;padding:3px;
-    display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);gap:2px;
-    box-shadow:var(--shadow), inset 0 0 0 2px rgba(120,150,230,.35), 0 0 44px rgba(90,160,255,.18);
+    width:min(100%,560px,calc(100dvh - 310px));
+    width:min(100cqw,100cqh,560px);
+    aspect-ratio:1/1;
+    background:var(--board);border-radius:23px;padding:6px;
+    display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);gap:3px;
+    box-shadow:var(--shadow), inset 0 0 0 1.5px rgba(140,170,240,.4),
+      inset 0 1px 0 rgba(255,255,255,.14), 0 0 54px rgba(90,160,255,.22);
     touch-action:none;position:relative;
   }
   .board-wrap.clear-pulse .board{animation:boardpulse .45s ease-out}
@@ -131,9 +162,9 @@
     background:linear-gradient(90deg,transparent,rgba(255,255,255,.85),transparent);
   }
   .cell{
-    border-radius:12%;
-    background:var(--cell);
-    box-shadow:inset 0 1px 3px rgba(0,0,0,.35), inset 0 -1px 0 var(--cell-edge);
+    border-radius:15%;
+    background:linear-gradient(160deg,#2d386c,var(--cell));
+    box-shadow:inset 0 1px 3px rgba(0,0,0,.4), inset 0 -1px 0 var(--cell-edge);
     position:relative;
   }
   .cell.filled,.piece .blk,.drag-ghost .blk{
@@ -221,11 +252,13 @@
 
   /* ---------- 方块托盘 ---------- */
   .tray{
-    width:min(calc(100vw - 4px),548px);display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;
+    flex:none;display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;
   }
   .slot{
-    height:138px;border-radius:18px;
-    background:var(--slot);border:2px dashed var(--slot-edge);
+    height:clamp(118px,17dvh,154px);border-radius:21px;
+    background:var(--slot);border:1.5px solid var(--slot-edge);
+    box-shadow:0 10px 24px rgba(8,12,40,.3), inset 0 1px 0 rgba(255,255,255,.14),
+      inset 0 -14px 24px rgba(10,16,50,.22);
     display:flex;align-items:center;justify-content:center;position:relative;
     /* 整个框都是拖动区：手指按在框里任何位置（不只方块上）都能拖，
        touch-action:none 防止浏览器把拖动当成滚动手势抢走。
@@ -274,7 +307,7 @@
   .drag-ghost.invalid{opacity:.7}
 
   .haptic-switch{position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:.01;pointer-events:none}
-  .hint{font-size:12.5px;color:var(--muted);font-weight:600;text-align:center;margin:0;line-height:1.4}
+  .hint{flex:none;font-size:12.5px;color:var(--muted);font-weight:600;text-align:center;margin:0;line-height:1.4}
   .combo-pill{
     display:none;align-items:center;gap:5px;
     background:linear-gradient(135deg,#ff8a3d,#ff5a5f);color:#fff;
@@ -286,13 +319,16 @@
   /* ---------- 游戏结束 ---------- */
   .overlay{
     position:fixed;inset:0;z-index:60;display:none;
-    background:rgba(8,15,28,.62);backdrop-filter:blur(4px);
+    background:rgba(10,16,40,.6);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
     align-items:center;justify-content:center;padding:20px;
+    padding-bottom:max(20px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
   }
   .overlay.on{display:flex}
   .over-card{
-    background:var(--panel);border-radius:26px;padding:30px 34px;text-align:center;
-    box-shadow:var(--shadow);max-width:340px;width:100%;
+    background:var(--card);border:1px solid var(--panel-edge);border-radius:28px;
+    padding:30px 34px;text-align:center;
+    box-shadow:var(--shadow), inset 0 1px 0 rgba(255,255,255,.2);
+    max-width:340px;width:100%;
     animation:spawn .4s cubic-bezier(.2,1.5,.4,1);
   }
   .over-card h2{margin:0 0 4px;font-size:30px;font-weight:900}
@@ -317,14 +353,16 @@
      不用先点空白。 */
   .start-overlay{
     position:fixed;inset:0;z-index:70;display:flex;
-    background:rgba(8,15,28,.55);backdrop-filter:blur(3px);
+    background:rgba(10,16,40,.5);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
     align-items:center;justify-content:center;padding:20px;
     padding-bottom:max(20px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
   }
   .start-overlay.off{display:none}
   .start-card{
-    background:var(--panel);border-radius:26px;padding:32px 30px 28px;text-align:center;
-    box-shadow:var(--shadow);max-width:340px;width:100%;
+    background:var(--card);border:1px solid var(--panel-edge);border-radius:30px;
+    padding:34px 30px 28px;text-align:center;
+    box-shadow:var(--shadow), inset 0 1px 0 rgba(255,255,255,.2);
+    max-width:340px;width:100%;
     animation:spawn .4s cubic-bezier(.2,1.5,.4,1);
   }
   .start-blocks{
@@ -359,26 +397,15 @@
     to{box-shadow:0 12px 34px rgba(74,222,94,.65), inset 0 1px 0 rgba(255,255,255,.35)}
   }
 
+  /* 矮屏（横屏/小窗）：托盘和顶栏收一收，棋盘自动按剩余高度缩小，
+     全屏布局本身不用再改——.wrap 的上下内边距已经含了安全区，
+     加到主屏幕的独立模式（状态栏半透明浮在页面上）也不会重合。 */
   @media (max-height:640px){
-    .slot{height:112px}
+    .slot{height:104px}
+    .stat{padding:4px 10px 5px}
     .stat .value{font-size:20px}.stat.score .value{font-size:24px}
-    .wrap{gap:7px;padding-top:6px}
-    .board-wrap{width:min(calc(100vw - 4px),548px,calc(100dvh - 238px))}
-  }
-  /* 加到主屏幕后是独立模式：状态栏是半透明浮在页面上的（black-translucent），
-     内容会顶到时间/电量下面重合模糊。给顶部留出安全区距离，
-     棋盘高度也把上下安全区扣掉，免得底下的托盘被挤出屏幕。 */
-  @media (display-mode: standalone){
-    .wrap{padding-top:calc(8px + env(safe-area-inset-top, 0px))}
-    .board-wrap{width:min(calc(100vw - 4px),548px,calc(100dvh - 262px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)))}
-  }
-  html.standalone .wrap{padding-top:calc(8px + env(safe-area-inset-top, 0px))}
-  html.standalone .board-wrap{width:min(calc(100vw - 4px),548px,calc(100dvh - 262px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)))}
-  @media (display-mode: standalone) and (max-height:640px){
-    .board-wrap{width:min(calc(100vw - 4px),548px,calc(100dvh - 238px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)))}
-  }
-  @media (max-height:640px){
-    html.standalone .board-wrap{width:min(calc(100vw - 4px),548px,calc(100dvh - 238px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)))}
+    .wrap{gap:7px;padding-top:calc(6px + env(safe-area-inset-top, 0px))}
+    .board{border-radius:18px;padding:4px;gap:2px}
   }
   @media (prefers-reduced-motion: reduce){
     .cell.placed,.piece.spawn,.praise.show,.piece.shake,body::before,.start-btn,.start-card,
