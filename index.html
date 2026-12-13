@@ -372,16 +372,55 @@
   }
 
   /* ---------- 音效 ---------- */
-  // iOS Safari 只认抬手/点击（touchend、click、pointerup）来解锁 WebAudio，
-  // 拖拽方块的 pointerdown 不算，拖拽里 preventDefault 后 click 也不会来；
-  // 而且在上下文 suspended 时排期的音符会被 iOS 直接丢掉。所以：
-  // 1) 在 pointerup/touchend/click 的捕获阶段解锁（赶在放下判定之前）；
-  // 2) 上下文还没跑起来时音效先排队，等 resume 成功再发声。
-  // 之前必须点一下静音再取消才有声音，就是因为只有那个按钮的 click 解锁了。
+  // iOS Safari 解锁 WebAudio 只认真正的用户手势，实测只有 click 最可靠：
+  // 之前拖方块时 pointerdown/pointermove 里 preventDefault() 把 click 压掉了，
+  // 拖放永远解锁不了，只有静音按钮的 click 能解锁，所以非得点两次静音才有声音。
+  // 现在：1) 拖拽不再 preventDefault（防滚动靠 CSS touch-action:none），
+  //        松手后 click 能正常产生并解锁；
+  //      2) 各种手势事件的捕获阶段都尝试解锁，赶在放下判定之前；
+  //      3) 再播一段无声音频元素帮忙解锁 iOS 音频会话；
+  //      4) 上下文 suspended 时排期的音符会被 iOS 丢掉，所以音效先排队，
+  //         resume 成功（或重试轮询发现跑起来）后再补发。
   var audioCtx = null, masterGain = null, muted = false;
   var gestureSeen = false, pendingTones = [];
+  var silentAudioEl = null, silentAudioPlayed = false;
+  var unlockRetryTimer = null, unlockRetryUntil = 0;
+  function silentAudioUnlock(){
+    if(silentAudioPlayed) return;
+    try{
+      if(!silentAudioEl){
+        // 现场拼一段 0.05 秒的无声 WAV，不用外部文件
+        var rate = 8000, samples = 400;
+        var buf = new ArrayBuffer(44 + samples * 2), v = new DataView(buf);
+        function wstr(off, s){ for(var i=0;i<s.length;i++) v.setUint8(off+i, s.charCodeAt(i)); }
+        wstr(0,"RIFF"); v.setUint32(4, 36 + samples*2, true); wstr(8,"WAVE");
+        wstr(12,"fmt "); v.setUint32(16,16,true); v.setUint16(20,1,true);
+        v.setUint16(22,1,true); v.setUint32(24,rate,true); v.setUint32(28,rate*2,true);
+        v.setUint16(32,2,true); v.setUint16(34,16,true);
+        wstr(36,"data"); v.setUint32(40, samples*2, true);
+        silentAudioEl = new Audio(URL.createObjectURL(new Blob([buf], { type:"audio/wav" })));
+        silentAudioEl.setAttribute("playsinline", "");
+      }
+      var p = silentAudioEl.play();
+      if(p && p.then) p.then(function(){ silentAudioPlayed = true; }).catch(function(){});
+    }catch(e){}
+  }
+  function startUnlockRetry(){
+    unlockRetryUntil = Date.now() + 3000;
+    if(unlockRetryTimer) return;
+    unlockRetryTimer = setInterval(function(){
+      if(!audioCtx || audioCtx.state === "running" || Date.now() > unlockRetryUntil){
+        clearInterval(unlockRetryTimer); unlockRetryTimer = null;
+        flushPendingTones();
+        return;
+      }
+      var p = audioCtx.resume();
+      if(p && p.then) p.then(flushPendingTones).catch(function(){});
+    }, 150);
+  }
   function ensureAudio(){
     gestureSeen = true;
+    silentAudioUnlock();
     // iOS：把音频会话设为 playback，静音开关打开时游戏声音也能响
     try{ if(navigator.audioSession) navigator.audioSession.type = "playback"; }catch(e){}
     if(!audioCtx){
@@ -409,6 +448,7 @@
       }catch(e){}
       var p = audioCtx.resume();
       if(p && p.then) p.then(flushPendingTones).catch(function(){});
+      startUnlockRetry();
     } else {
       flushPendingTones();
     }
@@ -419,10 +459,10 @@
     var now = Date.now();
     list.forEach(function(n){
       // 只补发刚刚排队的，太久的丢掉，免得解锁时一串旧音效一起响
-      if(now - n.at < 800) scheduleTone(n.freq, n.dur, n.type, n.gain, n.delay);
+      if(now - n.at < 3000) scheduleTone(n.freq, n.dur, n.type, n.gain, n.delay);
     });
   }
-  ["pointerdown","pointerup","touchend","click","keydown"].forEach(function(ev){
+  ["pointerdown","pointerup","touchstart","touchend","click","keydown"].forEach(function(ev){
     document.addEventListener(ev, ensureAudio, { passive:true, capture:true });
   });
   document.addEventListener("visibilitychange", function(){
@@ -777,7 +817,8 @@
   function onPieceDown(e, el){
     var index = +el.dataset.index;
     if(locked || gameOver || pieces[index].used) return;
-    e.preventDefault();
+    // 不要 preventDefault：会压掉松手后的 click，iOS 就解锁不了声音。
+    // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
     ensureAudio();
     var piece = pieces[index];
     var m = boardMetrics();
@@ -816,12 +857,16 @@
   }
   function onDragMove(e){
     if(!drag || e.pointerId !== drag.pointerId) return;
-    e.preventDefault();
-    if(Math.abs(e.clientX - drag.startX) + Math.abs(e.clientY - drag.startY) > 7) drag.moved = true;
+    // 同样不要 preventDefault，免得压掉 click 影响 iOS 解锁声音
+    if(!drag.moved && Math.abs(e.clientX - drag.startX) + Math.abs(e.clientY - drag.startY) > 7){
+      drag.moved = true;
+      ensureAudio();
+    }
     moveDrag(e.clientX, e.clientY);
   }
   function onDragUp(e){
     if(!drag || e.pointerId !== drag.pointerId) return;
+    ensureAudio();
     window.removeEventListener("pointermove", onDragMove);
     window.removeEventListener("pointerup", onDragUp);
     window.removeEventListener("pointercancel", onDragUp);
@@ -876,7 +921,7 @@
   boardEl.addEventListener("pointerdown", function(e){
     ensureAudio();
     if(selected < 0 || locked || gameOver) return;
-    e.preventDefault();
+    // 不要 preventDefault，保留 click 给 iOS 解锁声音
     var piece = pieces[selected];
     var o = originForCell(piece, boardCellFromEvent(e));
     if(!placePiece(selected, o.r, o.c)){
