@@ -372,135 +372,111 @@
   }
 
   /* ---------- 音效 ---------- */
-  // iOS Safari 解锁 WebAudio 只认真正的用户手势，实测只有 click 最可靠：
-  // 之前拖方块时 pointerdown/pointermove 里 preventDefault() 把 click 压掉了，
-  // 拖放永远解锁不了，只有静音按钮的 click 能解锁，所以非得点两次静音才有声音。
-  // 现在：1) 拖拽不再 preventDefault（防滚动靠 CSS touch-action:none），
-  //        松手后 click 能正常产生并解锁；
-  //      2) 各种手势事件的捕获阶段都尝试解锁，赶在放下判定之前；
-  //      3) 再播一段无声音频元素帮忙解锁 iOS 音频会话；
-  //      4) 上下文 suspended 时排期的音符会被 iOS 丢掉，所以音效先排队，
-  //         resume 成功（或重试轮询发现跑起来）后再补发。
-  var audioCtx = null, masterGain = null, muted = false;
-  var gestureSeen = false, pendingTones = [];
-  var silentAudioEl = null, silentAudioPlayed = false;
-  var unlockRetryTimer = null, unlockRetryUntil = 0;
-  function silentAudioUnlock(){
-    if(silentAudioPlayed) return;
-    try{
-      if(!silentAudioEl){
-        // 现场拼一段 0.05 秒的无声 WAV，不用外部文件
-        var rate = 8000, samples = 400;
-        var buf = new ArrayBuffer(44 + samples * 2), v = new DataView(buf);
-        function wstr(off, s){ for(var i=0;i<s.length;i++) v.setUint8(off+i, s.charCodeAt(i)); }
-        wstr(0,"RIFF"); v.setUint32(4, 36 + samples*2, true); wstr(8,"WAVE");
-        wstr(12,"fmt "); v.setUint32(16,16,true); v.setUint16(20,1,true);
-        v.setUint16(22,1,true); v.setUint32(24,rate,true); v.setUint32(28,rate*2,true);
-        v.setUint16(32,2,true); v.setUint16(34,16,true);
-        wstr(36,"data"); v.setUint32(40, samples*2, true);
-        silentAudioEl = new Audio(URL.createObjectURL(new Blob([buf], { type:"audio/wav" })));
-        silentAudioEl.setAttribute("playsinline", "");
+  // iOS 上拖方块时手指移动过，松手后不会产生 click，WebAudio 靠 click/tap
+  // 解锁的那套在拖放时永远等不到解锁，所以之前非得先点一下空白处才有声音。
+  // 改用 HTMLAudio：按下开始拖的那一刻（touchstart/pointerdown）就把每个
+  // 音效元素以静音播一遍完成解锁（iOS 上 volume 只读，必须用 muted），
+  // 松手放下时直接 play() 就能响，
+  // 不需要先点空白处。音效是现场合成的 WAV，不用外部文件。
+  var muted = false;
+  function renderWav(notes, duration){
+    var rate = 22050, total = Math.floor(rate * duration);
+    var data = new Float32Array(total);
+    notes.forEach(function(n){
+      var freq = n[0], start = n[1], dur = n[2], type = n[3] || "sine", gain = n[4] || 0.3;
+      var s0 = Math.floor(start * rate), s1 = Math.min(total, Math.floor((start + dur) * rate));
+      for(var i = s0; i < s1; i++){
+        var t = (i - s0) / rate, phase = freq * t, v;
+        if(type === "triangle") v = (2 / Math.PI) * Math.asin(Math.sin(2 * Math.PI * phase));
+        else if(type === "sawtooth") v = 2 * (phase - Math.floor(phase + 0.5));
+        else v = Math.sin(2 * Math.PI * phase);
+        data[i] += v * gain * Math.pow(0.0001 / gain, t / dur);
       }
-      var p = silentAudioEl.play();
-      if(p && p.then) p.then(function(){ silentAudioPlayed = true; }).catch(function(){});
-    }catch(e){}
-  }
-  function startUnlockRetry(){
-    unlockRetryUntil = Date.now() + 3000;
-    if(unlockRetryTimer) return;
-    unlockRetryTimer = setInterval(function(){
-      if(!audioCtx || audioCtx.state === "running" || Date.now() > unlockRetryUntil){
-        clearInterval(unlockRetryTimer); unlockRetryTimer = null;
-        flushPendingTones();
-        return;
-      }
-      var p = audioCtx.resume();
-      if(p && p.then) p.then(flushPendingTones).catch(function(){});
-    }, 150);
-  }
-  function ensureAudio(){
-    gestureSeen = true;
-    silentAudioUnlock();
-    // iOS：把音频会话设为 playback，静音开关打开时游戏声音也能响
-    try{ if(navigator.audioSession) navigator.audioSession.type = "playback"; }catch(e){}
-    if(!audioCtx){
-      try{
-        var AC = window.AudioContext || window.webkitAudioContext;
-        try{ audioCtx = new AC({ latencyHint: "interactive" }); }
-        catch(e2){ audioCtx = new AC(); }
-        masterGain = audioCtx.createGain();
-        masterGain.gain.value = 0.9;
-        var comp = audioCtx.createDynamicsCompressor();
-        masterGain.connect(comp);
-        comp.connect(audioCtx.destination);
-        audioCtx.onstatechange = flushPendingTones;
-      }catch(e){ audioCtx = null; }
-    }
-    if(!audioCtx) return;
-    if(audioCtx.state !== "running"){
-      // 在手势里播一段无声 buffer 帮忙解锁（iOS 经典做法）
-      try{
-        var buf = audioCtx.createBuffer(1, 1, 22050);
-        var src = audioCtx.createBufferSource();
-        src.buffer = buf;
-        src.connect(audioCtx.destination);
-        src.start(0);
-      }catch(e){}
-      var p = audioCtx.resume();
-      if(p && p.then) p.then(flushPendingTones).catch(function(){});
-      startUnlockRetry();
-    } else {
-      flushPendingTones();
-    }
-  }
-  function flushPendingTones(){
-    if(!audioCtx || audioCtx.state !== "running" || !pendingTones.length) return;
-    var list = pendingTones; pendingTones = [];
-    var now = Date.now();
-    list.forEach(function(n){
-      // 只补发刚刚排队的，太久的丢掉，免得解锁时一串旧音效一起响
-      if(now - n.at < 3000) scheduleTone(n.freq, n.dur, n.type, n.gain, n.delay);
     });
-  }
-  ["pointerdown","pointerup","touchstart","touchend","click","keydown"].forEach(function(ev){
-    document.addEventListener(ev, ensureAudio, { passive:true, capture:true });
-  });
-  document.addEventListener("visibilitychange", function(){
-    if(!document.hidden && audioCtx && audioCtx.state !== "running"){
-      var p = audioCtx.resume();
-      if(p && p.then) p.then(flushPendingTones).catch(function(){});
+    var buf = new ArrayBuffer(44 + total * 2), view = new DataView(buf);
+    function wstr(off, s){ for(var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+    wstr(0, "RIFF"); view.setUint32(4, 36 + total * 2, true); wstr(8, "WAVE");
+    wstr(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true); view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    wstr(36, "data"); view.setUint32(40, total * 2, true);
+    for(var j = 0; j < total; j++){
+      var sample = Math.max(-1, Math.min(1, data[j]));
+      view.setInt16(44 + j * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
     }
-  });
-  function scheduleTone(freq, dur, type, gain, delay){
-    var t = audioCtx.currentTime + 0.02 + (delay||0);
-    var o = audioCtx.createOscillator(), g = audioCtx.createGain();
-    o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
-    g.gain.setValueAtTime(gain || 0.2, t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(masterGain || audioCtx.destination);
-    o.start(t); o.stop(t + dur + 0.02);
+    return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
   }
-  function tone(freq, dur, type, gain, delay){
-    if(muted) return;
-    if(!audioCtx && !gestureSeen) return; // 还没碰过屏幕（如开局刷新方块），不建上下文
-    if(!audioCtx) ensureAudio();
-    if(!audioCtx) return;
-    if(audioCtx.state === "running"){
-      scheduleTone(freq, dur, type, gain, delay);
+  function makeSound(notes, duration){
+    var el = new Audio(renderWav(notes, duration));
+    el.preload = "auto";
+    el.setAttribute("playsinline", "");
+    return { el: el, primed: false, priming: false, token: 0 };
+  }
+  function clearNotes(base, count){
+    var notes = [];
+    for(var i = 0; i < count; i++) notes.push([base * Math.pow(1.26, i), i * 0.055, 0.22, "triangle", 0.38]);
+    return notes;
+  }
+  var SOUNDS = {
+    place: makeSound([[220, 0, 0.12, "triangle", 0.55], [440, 0.02, 0.09, "sine", 0.3]], 0.3),
+    clear: [
+      makeSound(clearNotes(523, 4), 0.55),
+      makeSound(clearNotes(587, 5), 0.6),
+      makeSound(clearNotes(659, 6), 0.65),
+      makeSound(clearNotes(740, 7), 0.7)
+    ],
+    bad: makeSound([[140, 0, 0.16, "sawtooth", 0.16]], 0.22),
+    spawn: makeSound([[660, 0, 0.1, "sine", 0.22], [880, 0.07, 0.12, "sine", 0.22]], 0.32),
+    over: makeSound([[392, 0, 0.35, "triangle", 0.38], [330, 0.17, 0.35, "triangle", 0.38],
+                     [262, 0.34, 0.35, "triangle", 0.38], [196, 0.51, 0.5, "triangle", 0.38]], 1.1)
+  };
+  var ALL_SOUNDS = [SOUNDS.place, SOUNDS.bad, SOUNDS.spawn, SOUNDS.over].concat(SOUNDS.clear);
+  function primeSound(s){
+    if(s.primed || s.priming) return;
+    s.priming = true;
+    var token = ++s.token;
+    s.el.muted = true;
+    var p;
+    try{ p = s.el.play(); }catch(e){ s.priming = false; s.el.muted = false; return; }
+    if(p && p.then){
+      p.then(function(){
+        if(s.token !== token) return; // 期间已经真播了，别暂停它
+        s.el.pause();
+        try{ s.el.currentTime = 0; }catch(e){}
+        s.el.muted = false;
+        s.primed = true; s.priming = false;
+      }).catch(function(){
+        if(s.token !== token) return;
+        s.el.muted = false; s.priming = false;
+      });
     } else {
-      // 没解锁成功前不排期，先排队，resume 成功后由 flushPendingTones 补发
-      pendingTones.push({ freq:freq, dur:dur, type:type, gain:gain, delay:delay, at:Date.now() });
-      ensureAudio();
+      s.el.pause(); s.el.muted = false; s.primed = true; s.priming = false;
     }
   }
-  function sndPlace(){ tone(220, .12, "triangle", .3); tone(440, .09, "sine", .16, .02); }
-  function sndClear(lines, cmb){
-    var base = 523 + (cmb-1)*60;
-    for(var i=0;i<3+lines;i++) tone(base * Math.pow(1.26,i), .22, "triangle", .22, i*.055);
+  function ensureAudio(){ ALL_SOUNDS.forEach(primeSound); }
+  ["pointerdown", "pointerup", "touchstart", "touchend", "click", "keydown"].forEach(function(ev){
+    document.addEventListener(ev, ensureAudio, { passive: true, capture: true });
+  });
+  function playSound(s){
+    if(muted) return;
+    s.token++; s.priming = false; s.primed = true;
+    s.el.muted = false;
+    try{ s.el.currentTime = 0; }catch(e){}
+    var p;
+    try{ p = s.el.play(); }catch(e){ return; }
+    if(p && p.catch) p.catch(function(){ s.primed = false; });
   }
-  function sndBad(){ tone(140, .16, "sawtooth", .09); }
-  function sndOver(){ [392,330,262,196].forEach(function(f,i){ tone(f,.35,"triangle",.2,i*.17); }); }
-  function sndSpawn(){ tone(660,.1,"sine",.1); tone(880,.12,"sine",.1,.07); }
+  function stopAllSounds(){
+    ALL_SOUNDS.forEach(function(s){ s.token++; s.priming = false; s.el.pause(); });
+  }
+  function sndPlace(){ playSound(SOUNDS.place); }
+  function sndClear(lines, cmb){
+    var idx = Math.min(SOUNDS.clear.length - 1, Math.max(0, (lines - 1) + (cmb >= 2 ? 1 : 0)));
+    playSound(SOUNDS.clear[idx]);
+  }
+  function sndBad(){ playSound(SOUNDS.bad); }
+  function sndOver(){ playSound(SOUNDS.over); }
+  function sndSpawn(){ playSound(SOUNDS.spawn); }
 
   /* ---------- 核心逻辑 ---------- */
   function randomShape(){
@@ -817,8 +793,8 @@
   function onPieceDown(e, el){
     var index = +el.dataset.index;
     if(locked || gameOver || pieces[index].used) return;
-    // 不要 preventDefault：会压掉松手后的 click，iOS 就解锁不了声音。
     // 防滚动靠 .piece 的 touch-action:none，防选中靠 body 的 user-select:none。
+    // 按下这一刻 ensureAudio() 已把音效元素解锁，松手放下直接响。
     ensureAudio();
     var piece = pieces[index];
     var m = boardMetrics();
@@ -857,7 +833,6 @@
   }
   function onDragMove(e){
     if(!drag || e.pointerId !== drag.pointerId) return;
-    // 同样不要 preventDefault，免得压掉 click 影响 iOS 解锁声音
     if(!drag.moved && Math.abs(e.clientX - drag.startX) + Math.abs(e.clientY - drag.startY) > 7){
       drag.moved = true;
       ensureAudio();
@@ -921,7 +896,6 @@
   boardEl.addEventListener("pointerdown", function(e){
     ensureAudio();
     if(selected < 0 || locked || gameOver) return;
-    // 不要 preventDefault，保留 click 给 iOS 解锁声音
     var piece = pieces[selected];
     var o = originForCell(piece, boardCellFromEvent(e));
     if(!placePiece(selected, o.r, o.c)){
@@ -971,7 +945,7 @@
   soundBtn.addEventListener("click", function(){
     ensureAudio();
     muted = !muted;
-    if(muted) pendingTones = [];
+    if(muted) stopAllSounds();
     document.getElementById("soundWaves").style.display = muted ? "none" : "";
     document.getElementById("soundMute").style.display = muted ? "" : "none";
     soundBtn.setAttribute("aria-label", muted ? "打开声音" : "关闭声音");
